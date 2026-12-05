@@ -19,8 +19,10 @@ import '../../core/data/medication_provider.dart';
 import '../../core/notifications/push_notification_service.dart';
 import '../../main.dart';
 import '../../services/dose_live_activity_service.dart';
+import '../../services/dose_logging_service.dart';
 import '../../services/dose_notification_service.dart';
 import '../../services/life360_location_service.dart';
+import '../auth/phone_verification_prompt.dart';
 import '../safety/services/location_service.dart';
 import '../safety/services/pulse_service.dart';
 import 'leader_dashboard.dart';
@@ -71,6 +73,9 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
     initializeFCM();
     // locationService = Life360LocationService(Supabase.instance.client);
     // locationService.startSharingMyLocation();
+    // WidgetsBinding.instance.addPostFrameCallback((_) {
+    //   if (mounted) askForPhoneVerification(context, ref);
+    // });
     super.initState();
   }
 
@@ -814,15 +819,6 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   ) async {
     final supabase = Supabase.instance.client;
 
-    await supabase.from('dose_logs').insert({
-      'medication_id': med.id,
-      'user_id': med.assignedTo,
-      'family_id': profile.familyId,
-      'scheduled_at': now.toIso8601String(), // no schedule; use log time
-      'taken_at': now.toIso8601String(),
-      'status': 'taken',
-    });
-
     await logWellEvent(supabase, {
       'family_id': profile.familyId,
       'user_id': profile.userId,
@@ -1128,7 +1124,11 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   //   }
   // }
 
-  Future<void> _logDose(Medication med) async {
+  Future<void> _logDose(
+    Medication med, {
+    DateTime? doseScheduledAt,
+    List<DoseLog>? knownLogs,
+  }) async {
     if (_loggingMedicationId != null) return;
 
     setState(() {
@@ -1151,19 +1151,23 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
         );
       }
       // final now = DateTime.now().toUtc();
-      final supabase = Supabase.instance.client;
+      final outcome = await DoseLoggingService.logTaken(
+        med: med,
+        familyId: profile.familyId,
+        doseScheduledAt: doseScheduledAt,
+      );
 
-      final medData = await supabase
-          .from('medications')
-          .select('scheduled_at, recurrence, days_of_week, reminder_sent')
-          .eq('id', med.id)
-          .single();
+      if (!outcome.didLog) {
+        final message = DoseLoggingService.messageForBlocked(outcome);
+        if (message != null && mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(message)));
+        }
+        return;
+      }
 
-      final isAsNeeded =
-          medData['recurrence'] == 'as_needed' ||
-          medData['scheduled_at'] == null;
-
-      if (isAsNeeded) {
+      if (outcome.status == DoseLogStatus.asNeeded) {
         await DoseNotificationService.instance.cancelMedication(med.id);
         //await DoseLiveActivityService.instance.end(med.id);
         await DoseLiveActivityService.instance.reschedule(
@@ -1174,150 +1178,6 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
         return;
       }
 
-      final scheduledAt = DateTime.parse(
-        medData['scheduled_at'].toString(),
-      ).toUtc();
-
-      final openMissed = await supabase
-          .from('dose_logs')
-          .select('id')
-          .eq('medication_id', med.id)
-          .eq('status', 'missed')
-          .eq('nag_active', true)
-          .isFilter('taken_at', null);
-
-      // Window checks apply only to a normal dose, not a catch-up of a missed one
-      if (openMissed.isEmpty) {
-        final loggingWindowStart = scheduledAt.subtract(
-          const Duration(hours: 1),
-        );
-        final loggingWindowEnd = scheduledAt.add(const Duration(hours: 1));
-
-        if (now.isBefore(loggingWindowStart)) {
-          final difference = loggingWindowStart.difference(now);
-          final hours = difference.inHours;
-          final minutes = difference.inMinutes % 60;
-          final seconds = difference.inSeconds % 60;
-
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  hours > 0
-                      ? 'Medication can be logged in ${hours}h ${minutes}m ${seconds}s.'
-                      : minutes > 0
-                      ? 'Medication can be logged in ${minutes}m ${seconds}s.'
-                      : 'Medication can be logged in ${seconds}s.',
-                ),
-              ),
-            );
-          }
-          return;
-        }
-
-        if (now.isAfter(loggingWindowEnd)) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('The medication logging window has expired.'),
-              ),
-            );
-          }
-          return;
-        }
-
-        final existingLog = await supabase
-            .from('dose_logs')
-            .select('id, status')
-            .eq('medication_id', med.id)
-            .eq('scheduled_at', scheduledAt.toIso8601String())
-            .eq('status', 'taken')
-            .maybeSingle();
-
-        if (existingLog != null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Medication already recorded.')),
-            );
-          }
-          return;
-        }
-      }
-      await Supabase.instance.client.from('dose_logs').insert({
-        'medication_id': med.id,
-        'user_id': med.assignedTo,
-        'family_id': profile.familyId,
-        'scheduled_at': now.toIso8601String(),
-        'taken_at': now.toIso8601String(),
-        'status': 'taken',
-      });
-      if (openMissed.isNotEmpty) {
-        // Cron already moved scheduled_at. Only stop the nagging.
-        await supabase
-            .from('dose_logs')
-            .update({'nag_active': false})
-            .eq('medication_id', med.id)
-            .eq('status', 'missed')
-            .eq('nag_active', true);
-      } else {
-        DateTime nextDate = DateTime.parse(medData['scheduled_at']);
-
-        switch (medData['recurrence']) {
-          case 'daily':
-            nextDate = nextDate.add(const Duration(days: 1));
-            break;
-
-          case 'every_other_day':
-            nextDate = nextDate.add(const Duration(days: 2));
-            break;
-
-          case 'weekly':
-            final days = List<int>.from(medData['days_of_week'] ?? [])..sort();
-
-            if (days.isEmpty) {
-              nextDate = nextDate.add(const Duration(days: 7));
-            } else {
-              final currentDay = nextDate.weekday % 7;
-
-              int? found;
-
-              for (final d in days) {
-                if (d > currentDay) {
-                  found = d;
-                  break;
-                }
-              }
-
-              found ??= days.first + 7;
-
-              nextDate = nextDate.add(Duration(days: found - currentDay));
-            }
-
-            break;
-
-          case 'monthly':
-            nextDate = DateTime(
-              nextDate.year,
-              nextDate.month + 1,
-              nextDate.day,
-              nextDate.hour,
-              nextDate.minute,
-            );
-            break;
-
-          default:
-            break;
-        }
-        await Supabase.instance.client
-            .from('medications')
-            .update({
-              'scheduled_at': nextDate.toUtc().toIso8601String(),
-
-              'reminder_sent': false,
-              'reminder_sent_at': null,
-            })
-            .eq('id', med.id);
-      }
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
@@ -1332,8 +1192,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       ref.invalidate(allDoseLogsProvider);
       ref.invalidate(familyMedicationsProvider);
       await DoseNotificationService.instance.cancelMedication(med.id);
-      //await DoseLiveActivityService.instance.end(med.id);
-      await DoseLiveActivityService.instance.reschedule(med, takenToday: true);
+      await DoseLiveActivityService.instance.end(med.id);
       try {
         final meds = await ref.read(familyMedicationsProvider.future);
         await _syncDoseReminders(meds, profile.userId);
@@ -1921,322 +1780,57 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                           const SizedBox(height: 14),
 
                                           ...activeMeds.map((med) {
-                                            // final nextDose = med.nextDoseToday;
-                                            DateTime? nextDose;
-
                                             final allLogsAsync = ref.watch(
                                               allDoseLogsProvider,
                                             );
                                             final logs =
                                                 allLogsAsync.value ?? [];
-
                                             final now = DateTime.now();
-                                            final startDate =
-                                                med.startDate ?? now;
 
-                                            bool isTakenToday = false;
+                                            final medicationLogs = logs
+                                                .where(
+                                                  (l) =>
+                                                      l.medicationId ==
+                                                          med.id &&
+                                                      (l.status == 'taken' ||
+                                                          l.status ==
+                                                              'not_taken'),
+                                                )
+                                                .toList();
 
-                                            final medicationLogs = logs.where(
-                                              (l) =>
-                                                  l.medicationId == med.id &&
-                                                  l.status == 'taken' &&
-                                                  l.takenAt != null &&
-                                                  med.assignedTo ==
-                                                      profile.userId,
-                                            );
+                                            final isTakenToday = medicationLogs
+                                                .any((l) {
+                                                  final takenAt = l.takenAt;
+                                                  return l.status == 'taken' &&
+                                                      takenAt != null &&
+                                                      takenAt.year ==
+                                                          now.year &&
+                                                      takenAt.month ==
+                                                          now.month &&
+                                                      takenAt.day == now.day;
+                                                });
 
-                                            switch (med.recurrence) {
-                                              case 'daily':
-                                                isTakenToday = medicationLogs
-                                                    .any(
-                                                      (log) =>
-                                                          log.takenAt!.year ==
-                                                              now.year &&
-                                                          log.takenAt!.month ==
-                                                              now.month &&
-                                                          log.takenAt!.day ==
-                                                              now.day,
-                                                    );
-                                                break;
+                                            final pendingToday = med
+                                                .nextUnloggedDoseForDate(
+                                                  now,
+                                                  medicationLogs,
+                                                );
+                                            final nextDose = med
+                                                .nextActionableDose(
+                                                  now,
+                                                  medicationLogs,
+                                                );
 
-                                              case 'every_other_day':
-                                                final diffDays = now
-                                                    .difference(startDate)
-                                                    .inDays;
+                                            // A dose is still outstanding today: keep
+                                            // the Log Dose button until every
+                                            // scheduled time has been handled.
+                                            final showLogButton =
+                                                med.scheduleTimes.isEmpty
+                                                ? !isTakenToday
+                                                : pendingToday != null;
+                                            final showUntilNext =
+                                                !showLogButton;
 
-                                                final shouldTakeToday =
-                                                    diffDays % 2 == 0;
-
-                                                isTakenToday =
-                                                    shouldTakeToday &&
-                                                    medicationLogs.any(
-                                                      (log) =>
-                                                          log.takenAt!.year ==
-                                                              now.year &&
-                                                          log.takenAt!.month ==
-                                                              now.month &&
-                                                          log.takenAt!.day ==
-                                                              now.day,
-                                                    );
-                                                break;
-
-                                              case 'weekly':
-                                                isTakenToday = medicationLogs
-                                                    .any((log) {
-                                                      final d = log.takenAt!;
-
-                                                      return d.weekday ==
-                                                              now.weekday &&
-                                                          d.year == now.year;
-                                                    });
-                                                break;
-
-                                              case 'monthly':
-                                                isTakenToday = medicationLogs
-                                                    .any((log) {
-                                                      final d = log.takenAt!;
-
-                                                      return d.day == now.day &&
-                                                          d.month ==
-                                                              now.month &&
-                                                          d.year == now.year;
-                                                    });
-                                                break;
-                                            }
-
-                                            if (med.scheduleTimes.isNotEmpty) {
-                                              final upcomingDoses =
-                                                  <DateTime>[];
-
-                                              for (final time
-                                                  in med.scheduleTimes) {
-                                                try {
-                                                  final parts = time.split(':');
-
-                                                  final hour = int.parse(
-                                                    parts[0],
-                                                  );
-
-                                                  final minute = int.parse(
-                                                    parts[1],
-                                                  );
-
-                                                  DateTime doseTime = DateTime(
-                                                    now.year,
-                                                    now.month,
-                                                    now.day,
-                                                    hour,
-                                                    minute,
-                                                  );
-
-                                                  final frequency = med
-                                                      .frequency
-                                                      .toLowerCase();
-
-                                                  // already logged → move next occurrence
-                                                  if (isTakenToday) {
-                                                    switch (med.recurrence) {
-                                                      case 'daily':
-                                                        doseTime = doseTime.add(
-                                                          const Duration(
-                                                            days: 1,
-                                                          ),
-                                                        );
-                                                        break;
-
-                                                      case 'every_other_day':
-                                                        doseTime = doseTime.add(
-                                                          const Duration(
-                                                            days: 2,
-                                                          ),
-                                                        );
-                                                        break;
-
-                                                      case 'weekly':
-                                                        doseTime = doseTime.add(
-                                                          const Duration(
-                                                            days: 7,
-                                                          ),
-                                                        );
-                                                        break;
-
-                                                      case 'monthly':
-                                                        doseTime = DateTime(
-                                                          doseTime.year,
-                                                          doseTime.month + 1,
-                                                          doseTime.day,
-                                                          doseTime.hour,
-                                                          doseTime.minute,
-                                                        );
-                                                        break;
-                                                    }
-                                                  }
-                                                  // normal schedule
-                                                  else {
-                                                    if (frequency.contains(
-                                                      'daily',
-                                                    )) {
-                                                      if (doseTime.isBefore(
-                                                        now,
-                                                      )) {
-                                                        doseTime = doseTime.add(
-                                                          const Duration(
-                                                            days: 1,
-                                                          ),
-                                                        );
-                                                      }
-                                                    } // WEEKLY
-                                                    else if (frequency.contains(
-                                                      'weekly',
-                                                    )) {
-                                                      // Sunday = 0 ... Saturday = 6 (same numbering the cron uses)
-                                                      final days =
-                                                          List<int>.from(
-                                                            med.daysOfWeek ??
-                                                                <int>[],
-                                                          )..sort();
-                                                      if (days.isEmpty)
-                                                        days.add(
-                                                          startDate.weekday % 7,
-                                                        );
-
-                                                      // Don't count down to a date before the start date
-                                                      final from =
-                                                          startDate.isAfter(now)
-                                                          ? startDate
-                                                          : now;
-                                                      final baseDay = DateTime(
-                                                        from.year,
-                                                        from.month,
-                                                        from.day,
-                                                        hour,
-                                                        minute,
-                                                      );
-
-                                                      DateTime? best;
-                                                      for (final d in days) {
-                                                        final add =
-                                                            (d -
-                                                                (baseDay.weekday %
-                                                                    7)) %
-                                                            7; // always 0..6 in Dart
-                                                        var candidate = baseDay
-                                                            .add(
-                                                              Duration(
-                                                                days: add,
-                                                              ),
-                                                            );
-                                                        if (candidate.isBefore(
-                                                          now,
-                                                        )) {
-                                                          candidate = candidate
-                                                              .add(
-                                                                const Duration(
-                                                                  days: 7,
-                                                                ),
-                                                              );
-                                                        }
-                                                        if (best == null ||
-                                                            candidate.isBefore(
-                                                              best,
-                                                            ))
-                                                          best = candidate;
-                                                      }
-                                                      doseTime = best!;
-                                                    } else if (frequency
-                                                        .contains(
-                                                          'every other',
-                                                        )) {
-                                                      final daysSinceStart = now
-                                                          .difference(startDate)
-                                                          .inDays;
-
-                                                      final shouldTakeToday =
-                                                          daysSinceStart % 2 ==
-                                                          0;
-
-                                                      if (!shouldTakeToday ||
-                                                          doseTime.isBefore(
-                                                            now,
-                                                          )) {
-                                                        doseTime = doseTime.add(
-                                                          const Duration(
-                                                            days: 1,
-                                                          ),
-                                                        );
-
-                                                        while (doseTime
-                                                                    .difference(
-                                                                      startDate,
-                                                                    )
-                                                                    .inDays %
-                                                                2 !=
-                                                            0) {
-                                                          doseTime = doseTime
-                                                              .add(
-                                                                const Duration(
-                                                                  days: 1,
-                                                                ),
-                                                              );
-                                                        }
-                                                      }
-                                                    } else if (frequency
-                                                        .contains('weekly')) {
-                                                      while (doseTime.weekday !=
-                                                              startDate
-                                                                  .weekday ||
-                                                          doseTime.isBefore(
-                                                            now,
-                                                          )) {
-                                                        doseTime = doseTime.add(
-                                                          const Duration(
-                                                            days: 1,
-                                                          ),
-                                                        );
-                                                      }
-                                                    } else if (frequency
-                                                        .contains('monthly')) {
-                                                      doseTime = DateTime(
-                                                        now.year,
-                                                        now.month,
-                                                        startDate.day,
-                                                        hour,
-                                                        minute,
-                                                      );
-
-                                                      if (doseTime.isBefore(
-                                                        now,
-                                                      )) {
-                                                        doseTime = DateTime(
-                                                          now.year,
-                                                          now.month + 1,
-                                                          startDate.day,
-                                                          hour,
-                                                          minute,
-                                                        );
-                                                      }
-                                                    } else if (frequency
-                                                        .contains(
-                                                          'as needed',
-                                                        )) {
-                                                      continue;
-                                                    }
-                                                  }
-
-                                                  upcomingDoses.add(doseTime);
-                                                } catch (e) {
-                                                  debugPrint(
-                                                    "Dose parse error: $e",
-                                                  );
-                                                }
-                                              }
-
-                                              upcomingDoses.sort();
-
-                                              if (upcomingDoses.isNotEmpty) {
-                                                nextDose = upcomingDoses.first;
-                                              }
-                                            }
                                             return Container(
                                               margin: const EdgeInsets.only(
                                                 bottom: 12,
@@ -2444,21 +2038,32 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                                     ),
                                                                 ],
                                                               ),
-                                                              Text(
-                                                                "Until Next Dose",
-                                                                style: TextStyle(
-                                                                  fontSize: 12,
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .bold,
-                                                                  color: ShieldColors
-                                                                      .activeTeal,
+                                                              if (nextDose !=
+                                                                  null)
+                                                                Text(
+                                                                  'Next: ${DateFormat.jm().format(nextDose)}',
+                                                                  style: TextStyle(
+                                                                    fontSize:
+                                                                        11,
+                                                                    color: Colors
+                                                                        .grey
+                                                                        .shade600,
+                                                                  ),
                                                                 ),
-                                                              ),
-                                                              const SizedBox(
-                                                                height: 10,
-                                                              ),
-                                                              if (!isTakenToday)
+                                                              if (showUntilNext)
+                                                                Text(
+                                                                  "Until Next Dose",
+                                                                  style: TextStyle(
+                                                                    fontSize:
+                                                                        12,
+                                                                    fontWeight:
+                                                                        FontWeight
+                                                                            .bold,
+                                                                    color: ShieldColors
+                                                                        .activeTeal,
+                                                                  ),
+                                                                )
+                                                              else
                                                                 SizedBox(
                                                                   width: 110,
                                                                   height: 34,
@@ -2469,6 +2074,10 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                                         ? null
                                                                         : () => _logDose(
                                                                             med,
+                                                                            doseScheduledAt:
+                                                                                pendingToday,
+                                                                            knownLogs:
+                                                                                medicationLogs,
                                                                           ),
 
                                                                     style: ElevatedButton.styleFrom(

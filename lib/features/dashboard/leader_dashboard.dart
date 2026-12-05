@@ -4111,6 +4111,7 @@ class NotTakenAcknowledgeCard extends ConsumerWidget {
               (l) =>
                   l.status == 'not_taken' &&
                   l.acknowledgedAt == null &&
+                  l.familyId == profile.familyId &&
                   !(profile.role == 'leader' && l.userId == profile.userId),
             )
             .toList();

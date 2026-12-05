@@ -111,10 +111,7 @@ class DoseLiveActivityService {
   //     }
   //   }
   // }
-  Future<void> sync(
-    List<dynamic> myMeds, {
-    bool Function(dynamic med)? isTakenToday,
-  }) async {
+  Future<void> sync(List<dynamic> myMeds) async {
     if (!await _prepare()) return;
 
     for (final t in _timers.values) {
@@ -123,56 +120,83 @@ class DoseLiveActivityService {
     _timers.clear();
     await _la.endAllActivities();
 
+    _pruneHandled();
     for (final m in myMeds) {
-      _schedule(m, takenToday: isTakenToday?.call(m) ?? false);
+      _schedule(m);
     }
   }
 
-  final Map<String, DateTime> _handledDay = {};
+  /// Doses already taken / skipped, per medication, so the countdown moves on to
+  /// the next scheduled time of the same day instead of the same dose again.
+  final Map<String, Set<DateTime>> _handled = {};
 
   /// Call after taken / not taken so the countdown moves to the next occurrence
-  // Future<void> reschedule(dynamic m, {bool takenToday = true}) async {
-  //   await end(m.id as String);
-  //   if (!await _prepare()) return;
-  //   _schedule(m, takenToday: takenToday);
-  // }
-  Future<void> reschedule(dynamic m, {bool takenToday = true}) async {
+  Future<void> reschedule(
+    dynamic m, {
+    bool takenToday = true,
+    DateTime? doseAt,
+  }) async {
     final id = m.id as String;
-    if (takenToday) _handledDay[id] = DateTime.now();
+    if (takenToday) _markHandled(m, doseAt: doseAt);
     await end(id);
     if (!await _prepare()) return;
-    _schedule(m, takenToday: takenToday);
+    _schedule(m);
   }
 
-  void _schedule(dynamic m, {required bool takenToday}) {
-    final now = DateTime.now();
-    final h = _handledDay[m.id as String];
-    if (h != null &&
-        h.year == now.year &&
-        h.month == now.month &&
-        h.day == now.day) {
-      takenToday = true;
-    }
-    // final now = DateTime.now();
-    final List<String> times = List<String>.from(m.scheduleTimes ?? <String>[]);
+  void _markHandled(dynamic m, {DateTime? doseAt}) {
+    final dose = doseAt ?? _currentDose(m);
+    if (dose == null) return;
+    (_handled[m.id as String] ??= <DateTime>{})
+        .add(DoseSchedule.atMinute(dose));
+  }
 
-    final DateTime? next = times.isNotEmpty
-        ? DoseSchedule.nextDose(
-            scheduleTimes: times,
-            recurrence: '${m.recurrence ?? 'daily'}',
-            frequency: '${m.frequency ?? ''}',
-            daysOfWeek: (m.daysOfWeek as List?)?.cast<int>(),
-            startDate: (m.startDate as DateTime?) ?? now,
-            // use your startDate source
-            isTakenToday: takenToday,
-            now: now,
-          )
-        : (m.nextDoseToday as DateTime?)
-              ?.toLocal(); // fallback to old behaviour
+  /// The dose being acted on: the latest one already started today, otherwise
+  /// the next one still to come today.
+  DateTime? _currentDose(dynamic m) {
+    final now = DateTime.now();
+    List<DateTime> today;
+    try {
+      today = List<DateTime>.from(m.scheduledDosesForDate(now) as List);
+    } catch (_) {
+      return null;
+    }
+    DateTime? latestPast;
+    for (final dose in today) {
+      if (dose.isAfter(now)) return latestPast ?? dose;
+      latestPast = dose;
+    }
+    return latestPast;
+  }
+
+  void _pruneHandled() {
+    final cutoff = DateTime.now().subtract(const Duration(days: 2));
+    _handled.removeWhere((_, doses) {
+      doses.removeWhere((d) => d.isBefore(cutoff));
+      return doses.isEmpty;
+    });
+  }
+
+  void _schedule(dynamic m) {
+    final now = DateTime.now();
+    final medId = m.id as String;
+    final List<String> times = List<String>.from(m.scheduleTimes ?? <String>[]);
+    if (times.isEmpty) return;
+
+    final DateTime? next = DoseSchedule.nextDose(
+      scheduleTimes: times,
+      recurrence: '${m.recurrence ?? 'daily'}',
+      frequency: '${m.frequency ?? ''}',
+      daysOfWeek: (m.daysOfWeek as List?)?.cast<int>(),
+      startDate: (m.startDate as DateTime?) ?? now,
+      endDate: m.endDate as DateTime?,
+      handledDoses: _handled[medId] ?? const <DateTime>{},
+      now: now,
+    );
 
     if (next == null || !next.isAfter(now)) return;
 
-    final medId = m.id as String;
+    // debugPrint('[LiveActivity] next=$next for $medId');
+
     final name = '${m.medicationName}';
     final dosage = '${m.dosage}';
     final start = next.subtract(const Duration(minutes: leadMinutes));
@@ -210,7 +234,12 @@ class DoseLiveActivityService {
 }
 
 class DoseSchedule {
-  /// Next dose >= now (or >= tomorrow 00:00 if today's dose is already taken).
+  /// Normalises a moment to its minute, so a dose time and a dose log for the
+  /// same dose compare equal regardless of seconds / time zone handling.
+  static DateTime atMinute(DateTime d) =>
+      DateTime(d.year, d.month, d.day, d.hour, d.minute);
+
+  /// Next dose at or after [now] that is not in [handledDoses].
   /// daysOfWeek uses Sunday = 0 ... Saturday = 6, same as the cron.
   static DateTime? nextDose({
     required List<String> scheduleTimes,
@@ -218,60 +247,131 @@ class DoseSchedule {
     required String frequency,
     required DateTime startDate,
     List<int>? daysOfWeek,
-    bool isTakenToday = false,
+    DateTime? endDate,
+    Set<DateTime> handledDoses = const {},
     DateTime? now,
   }) {
-    now ??= DateTime.now();
-    final freq = frequency.toLowerCase();
-    if (freq.contains('as needed')) return null;
+    final doses = upcomingDoses(
+      scheduleTimes: scheduleTimes,
+      recurrence: recurrence,
+      frequency: frequency,
+      startDate: startDate,
+      daysOfWeek: daysOfWeek,
+      endDate: endDate,
+      handledDoses: handledDoses,
+      now: now,
+      limit: 1,
+    );
+    return doses.isEmpty ? null : doses.first;
+  }
 
-    final kind = freq.contains('weekly') ? 'weekly' : recurrence;
-    final cutoff = isTakenToday
-        ? DateTime(now.year, now.month, now.day + 1)
-        : now;
+  /// The next [limit] doses at or after [now], earliest first.
+  ///
+  /// Every entry of [scheduleTimes] is its own dose, so a medication set at
+  /// 09:00 and 12:00 returns both for the same date. Doses already logged
+  /// (passed in [handledDoses]) are skipped, which is what makes a 09:00 dose
+  /// hand over to the 12:00 one once it is taken or marked not taken.
+  static List<DateTime> upcomingDoses({
+    required List<String> scheduleTimes,
+    required String recurrence,
+    required String frequency,
+    required DateTime startDate,
+    List<int>? daysOfWeek,
+    DateTime? endDate,
+    Set<DateTime> handledDoses = const {},
+    DateTime? now,
+    int limit = 1,
+  }) {
+    final from = now ?? DateTime.now();
+    final out = <DateTime>[];
+    if (limit <= 0) return out;
+    if (frequency.toLowerCase().contains('as needed')) return out;
+
+    final minutes = scheduleTimes.map(_parseTime).whereType<int>().toList()
+      ..sort();
+    if (minutes.isEmpty) return out;
+
+    final kind = frequency.toLowerCase().contains('weekly')
+        ? 'weekly'
+        : recurrence;
     final startDay = DateTime(startDate.year, startDate.month, startDate.day);
+    final endDay = endDate == null
+        ? null
+        : DateTime(endDate.year, endDate.month, endDate.day);
     final weekDays = (daysOfWeek == null || daysOfWeek.isEmpty)
         ? <int>{startDate.weekday % 7}
         : daysOfWeek.toSet();
 
-    DateTime? best;
-    for (final t in scheduleTimes) {
-      final parts = t.split(':');
-      if (parts.length < 2) continue;
-      final h = int.tryParse(parts[0]);
-      final m = int.tryParse(parts[1]);
-      if (h == null || m == null) continue;
+    for (var i = 0; out.length < limit && i < 400; i++) {
+      // DateTime() normalizes overflow and is DST-safe (unlike add(Duration))
+      final day = DateTime(from.year, from.month, from.day + i);
+      if (day.isBefore(startDay)) continue;
+      if (endDay != null && day.isAfter(endDay)) break;
 
-      for (var i = 0; i < 400; i++) {
-        // DateTime() normalizes overflow and is DST-safe (unlike add(Duration))
-        final c = DateTime(cutoff.year, cutoff.month, cutoff.day + i, h, m);
-        if (c.isBefore(cutoff)) continue;
-        final day = DateTime(c.year, c.month, c.day);
-        if (day.isBefore(startDay)) continue;
+      final ok = switch (kind) {
+        'every_other_day' =>
+          DateTime.utc(day.year, day.month, day.day)
+                      .difference(
+                        DateTime.utc(
+                          startDay.year,
+                          startDay.month,
+                          startDay.day,
+                        ),
+                      )
+                      .inDays %
+                  2 ==
+              0,
+        'weekly' => weekDays.contains(day.weekday % 7),
+        'monthly' => day.day == startDate.day,
+        _ => true, // daily
+      };
+      if (!ok) continue;
 
-        final ok = switch (kind) {
-          'every_other_day' =>
-            DateTime.utc(day.year, day.month, day.day)
-                        .difference(
-                          DateTime.utc(
-                            startDay.year,
-                            startDay.month,
-                            startDay.day,
-                          ),
-                        )
-                        .inDays %
-                    2 ==
-                0,
-          'weekly' => weekDays.contains(c.weekday % 7),
-          'monthly' => c.day == startDate.day,
-          _ => true, // daily
-        };
-        if (!ok) continue;
-
-        if (best == null || c.isBefore(best)) best = c;
-        break;
+      for (final minuteOfDay in minutes) {
+        final dose = DateTime(
+          day.year,
+          day.month,
+          day.day,
+          minuteOfDay ~/ 60,
+          minuteOfDay % 60,
+        );
+        if (dose.isBefore(from)) continue;
+        if (handledDoses.contains(dose)) continue;
+        out.add(dose);
+        if (out.length >= limit) break;
       }
     }
-    return best;
+    return out;
+  }
+
+  /// Half the shortest gap between two doses (capped at 15 minutes), mirroring
+  /// the cron's `slotMatchMs()` so a dose-log match can never reach a
+  /// neighbouring slot.
+  static Duration slotTolerance(List<String> scheduleTimes) {
+    const cap = Duration(minutes: 15);
+    final minutes = scheduleTimes.map(_parseTime).whereType<int>().toList()
+      ..sort();
+
+    var minGap = 0;
+    for (var i = 1; i < minutes.length; i++) {
+      final gap = minutes[i] - minutes[i - 1];
+      if (gap <= 0) continue;
+      if (minGap == 0 || gap < minGap) minGap = gap;
+    }
+
+    if (minGap == 0) return cap;
+    final half = Duration(milliseconds: minGap * 30000 - 1000);
+    if (half.isNegative) return Duration.zero;
+    return half < cap ? half : cap;
+  }
+
+  /// "08:30" -> 510 (minutes since midnight)
+  static int? _parseTime(String time) {
+    final parts = time.split(':');
+    if (parts.length < 2) return null;
+    final h = int.tryParse(parts[0]);
+    final m = int.tryParse(parts[1]);
+    if (h == null || m == null) return null;
+    return h * 60 + m;
   }
 }

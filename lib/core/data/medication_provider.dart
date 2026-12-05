@@ -79,16 +79,200 @@ class Medication {
     return [];
   }
 
+  /// Parses and sorts [scheduleTimes] ("HH:mm") into local [DateTime]s for
+  /// [date], ignoring the recurrence. Used internally by the schedule helpers.
+  List<DateTime> _doseTimesForDate(DateTime date) {
+    final doses = <DateTime>[];
+    for (final t in scheduleTimes) {
+      final parts = t.split(':');
+      if (parts.length != 2) continue;
+      final hour = int.tryParse(parts[0]);
+      final minute = int.tryParse(parts[1]);
+      if (hour == null || minute == null) continue;
+      doses.add(DateTime(date.year, date.month, date.day, hour, minute));
+    }
+    doses.sort((a, b) => a.compareTo(b));
+    return doses;
+  }
+
+  /// Whether this medication is due on [date] according to its recurrence,
+  /// start date and end date.
+  bool isScheduledOn(DateTime date) {
+    final day = DateTime(date.year, date.month, date.day);
+
+    if (startDate != null) {
+      final start = DateTime(startDate!.year, startDate!.month, startDate!.day);
+      if (day.isBefore(start)) return false;
+    }
+
+    if (endDate != null) {
+      final end = DateTime(endDate!.year, endDate!.month, endDate!.day);
+      if (day.isAfter(end)) return false;
+    }
+
+    switch (recurrence) {
+      case 'daily':
+        return true;
+      case 'every_other_day':
+        if (startDate == null) return true;
+        final start = DateTime(
+          startDate!.year,
+          startDate!.month,
+          startDate!.day,
+        );
+        final diff = DateTime.utc(
+          day.year,
+          day.month,
+          day.day,
+        ).difference(DateTime.utc(start.year, start.month, start.day)).inDays;
+        return diff.isEven;
+      case 'weekly':
+        final days = daysOfWeek.isEmpty
+            ? (startDate == null ? <int>[] : <int>[startDate!.weekday % 7])
+            : daysOfWeek;
+        if (days.isEmpty) return true;
+        return days.contains(day.weekday % 7);
+      case 'monthly':
+        return startDate == null || day.day == startDate!.day;
+      case 'as_needed':
+        return false;
+      default:
+        return true;
+    }
+  }
+
+  /// Parses and sorts [scheduleTimes] ("HH:mm") into local [DateTime]s for
+  /// [date]. Returns an empty list when the medication is not due that day.
+  List<DateTime> scheduledDosesForDate(DateTime date) {
+    if (!isScheduledOn(date)) return [];
+    return _doseTimesForDate(date);
+  }
+
+  /// Returns true if [doseTime] has already been logged as 'taken' or 'not_taken'.
+  bool isDoseLogged(DateTime doseTime, List<DoseLog> logs) {
+    final targetLocal = doseTime.toLocal();
+    return logs.any((log) {
+      if (log.medicationId != id) return false;
+      if (log.status != 'taken' && log.status != 'not_taken') return false;
+      final scheduled = log.scheduledAt?.toLocal();
+      if (scheduled == null) return false;
+      return scheduled.year == targetLocal.year &&
+          scheduled.month == targetLocal.month &&
+          scheduled.day == targetLocal.day &&
+          scheduled.hour == targetLocal.hour &&
+          scheduled.minute == targetLocal.minute;
+    });
+  }
+
+  /// The earliest scheduled dose on [date] that has not been taken or
+  /// skipped yet. Returns null when every dose for that day is done (or the
+  /// medication is not due that day).
+  DateTime? nextUnloggedDoseForDate(DateTime date, List<DoseLog> logs) {
+    for (final dose in scheduledDosesForDate(date)) {
+      if (!isDoseLogged(dose, logs)) return dose;
+    }
+    return null;
+  }
+
+  /// True when [date] has scheduled doses and all of them are logged as
+  /// taken or not taken.
+  bool areAllDosesLoggedForDate(DateTime date, List<DoseLog> logs) {
+    final doses = scheduledDosesForDate(date);
+    return doses.isNotEmpty && doses.every((dose) => isDoseLogged(dose, logs));
+  }
+
+  /// The next dose that still needs attention:
+  /// - the earliest unlogged dose today (even if its time already passed), or
+  /// - the first dose on the next scheduled day when today is complete.
+  ///
+  /// Returns null for as-needed medications or when the course has ended.
+  DateTime? nextActionableDose(DateTime now, List<DoseLog> logs) {
+    final pendingToday = nextUnloggedDoseForDate(now, logs);
+    if (pendingToday != null) return pendingToday;
+
+    final nextDay = _nextScheduledDayAfter(now);
+    if (nextDay == null) return null;
+
+    final doses = _doseTimesForDate(nextDay);
+    return doses.isEmpty ? null : doses.first;
+  }
+
+  /// The next dose at or after [from] that is still unlogged, falling back to
+  /// the first dose on the next scheduled day. Doses earlier than [from] are
+  /// ignored so a dose logged without full history can never move the
+  /// schedule backwards.
+  DateTime? nextDoseAfterLogging(DateTime from, List<DoseLog> logs) {
+    for (final dose in scheduledDosesForDate(from)) {
+      if (dose.isBefore(from)) continue;
+      if (!isDoseLogged(dose, logs)) return dose;
+    }
+
+    final nextDay = _nextScheduledDayAfter(from);
+    if (nextDay == null) return null;
+
+    final doses = _doseTimesForDate(nextDay);
+    return doses.isEmpty ? null : doses.first;
+  }
+
+  /// The next day after [date] on which this medication is scheduled.
+  DateTime? _nextScheduledDayAfter(DateTime date) {
+    final day = DateTime(date.year, date.month, date.day);
+    final start = startDate == null
+        ? null
+        : DateTime(startDate!.year, startDate!.month, startDate!.day);
+    final end = endDate == null
+        ? null
+        : DateTime(endDate!.year, endDate!.month, endDate!.day);
+
+    var candidate = day.add(const Duration(days: 1));
+    if (start != null && candidate.isBefore(start)) candidate = start;
+
+    for (var i = 0; i < 400; i++) {
+      final check = candidate.add(Duration(days: i));
+      if (end != null && check.isAfter(end)) return null;
+      if (isScheduledOn(check)) return check;
+    }
+    return null;
+  }
+
+  /// Returns the next scheduled [DateTime] (in local time) after [currentScheduledAt].
+  /// Checks remaining [scheduleTimes] on the same day before advancing by [recurrence].
+  DateTime nextScheduledAfter(DateTime currentScheduledAt) {
+    final currentLocal = currentScheduledAt.toLocal();
+    // Remaining times today only count when today is actually a scheduled day
+    // (matters for weekly schedules whose pointer sits on a skipped weekday).
+    final todayDoses = isScheduledOn(currentLocal)
+        ? _doseTimesForDate(currentLocal)
+        : const <DateTime>[];
+
+    for (final dose in todayDoses) {
+      if (dose.isAfter(currentLocal)) {
+        return dose;
+      }
+    }
+
+    // No more doses today; advance to the next scheduled day at the first time.
+    final nextDay = _nextScheduledDayAfter(currentLocal);
+    if (nextDay != null) {
+      final nextDayDoses = _doseTimesForDate(nextDay);
+      if (nextDayDoses.isNotEmpty) return nextDayDoses.first;
+    }
+
+    // Fallback: keep the same wall-clock time on the following day.
+    return DateTime(
+      currentLocal.year,
+      currentLocal.month,
+      currentLocal.day + 1,
+      currentLocal.hour,
+      currentLocal.minute,
+    );
+  }
+
   /// Returns the next scheduled dose time for today, or null if none remaining.
   DateTime? get nextDoseToday {
     if (scheduleTimes.isEmpty) return null;
     final now = DateTime.now();
-    for (final t in scheduleTimes) {
-      final parts = t.split(':');
-      if (parts.length != 2) continue;
-      final hour = int.tryParse(parts[0]) ?? 0;
-      final minute = int.tryParse(parts[1]) ?? 0;
-      final doseTime = DateTime(now.year, now.month, now.day, hour, minute);
+    for (final doseTime in scheduledDosesForDate(now)) {
       if (doseTime.isAfter(now)) return doseTime;
     }
     return null;
@@ -242,6 +426,7 @@ final allMedicationHistoryProvider =
           .from('dose_logs')
           .select('''
       scheduled_at,
+      created_at,
       taken_at,
       status,
       reason,
@@ -256,7 +441,7 @@ final allMedicationHistoryProvider =
       )
     ''')
           .eq('medications.family_id', familyId)
-          .order('scheduled_at', ascending: false);
+          .order('created_at', ascending: false);
 
       return List<Map<String, dynamic>>.from(data);
     }); //

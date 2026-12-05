@@ -353,7 +353,6 @@ class _MedicationHistoryScreenState
         },
 
         data: (items) {
-          print(items);
           if (items.isEmpty) {
             return const Center(child: Text('No medication logs'));
           }
@@ -387,8 +386,12 @@ class _MedicationHistoryScreenState
               //   'RAW scheduled_at TYPE: ${item['scheduled_at'].runtimeType}',
               // );
               final date = DateTime.parse(item['scheduled_at']).toLocal();
+              final created = DateTime.parse(item['created_at']).toLocal();
               // print('PARSED: $date');
               //final date = DateTime.parse(item['scheduled_at']).toLocal();
+              if (item['reason'] == 'testing') {
+                return SizedBox.shrink();
+              }
               return Card(
                 margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
 
@@ -410,10 +413,10 @@ class _MedicationHistoryScreenState
                       SizedBox(height: 3),
                       Text(
                         status == 'missed'
-                            ? 'Missed at: ${DateFormat('dd MMM yyyy • hh:mm a').format(date)}'
+                            ? 'Missed at: ${DateFormat('dd MMM yyyy • hh:mm a').format(created)}'
                             : status == "not_taken"
-                            ? "Marked at: ${DateFormat('dd MMM yyyy • hh:mm a').format(date)}"
-                            : 'Taken at: ${DateFormat('dd MMM yyyy • hh:mm a').format(date)}',
+                            ? "Marked at: ${DateFormat('dd MMM yyyy • hh:mm a').format(created)}"
+                            : 'Taken at: ${DateFormat('dd MMM yyyy • hh:mm a').format(created)}',
                       ),
                       SizedBox(height: 3),
                       if (status == "not_taken" && item['reason'] != null)

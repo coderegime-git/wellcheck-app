@@ -1404,21 +1404,50 @@ class ScheduledCheckinsScreen extends ConsumerWidget {
                             },
                           );
 
-                          if (confirmed != true) return;
+                          try {
+                            final scheduleId = schedule['id'];
 
-                          await Supabase.instance.client
-                              .from('checkin_schedules')
-                              .delete()
-                              .eq('id', schedule['id']);
+                            debugPrint('Deleting schedule ID: $scheduleId');
 
-                          ref.invalidate(schedulesProvider);
+                            final response = await Supabase.instance.client
+                                .from('checkin_schedules')
+                                .delete()
+                                .eq('id', scheduleId)
+                                .select();
 
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Check-in deleted successfully'),
-                              ),
+                            debugPrint('Delete response: $response');
+                            debugPrint(
+                              'Deleted rows count: ${response.length}',
                             );
+
+                            if (response.isEmpty) {
+                              debugPrint(
+                                'No rows deleted. Check ID or RLS policy.',
+                              );
+
+                              throw Exception(
+                                'No matching schedule deleted. Check ID or RLS.',
+                              );
+                            }
+
+                            ref.invalidate(schedulesProvider);
+
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Check-in deleted successfully',
+                                  ),
+                                ),
+                              );
+                            }
+                          } on PostgrestException catch (e) {
+                            debugPrint('Supabase error: ${e.message}');
+                            debugPrint('Code: ${e.code}');
+                            debugPrint('Details: ${e.details}');
+                            debugPrint('Hint: ${e.hint}');
+                          } catch (e) {
+                            debugPrint('Unexpected error: $e');
                           }
                         },
                       ),

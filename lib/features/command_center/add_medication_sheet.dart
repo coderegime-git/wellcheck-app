@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
+import 'package:well_check_v3/core/data/device_timezone.dart';
 import 'package:well_check_v3/core/data/medication_provider.dart';
 import 'package:well_check_v3/core/notifications/medication_notification_service.dart';
 import 'package:intl/intl.dart';
@@ -124,6 +125,51 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
 
   String _formatTime(TimeOfDay t) =>
       '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  /// Whether the edited timetable equals the one already stored on [previous].
+  ///
+  /// `medications.scheduled_at` is a pointer to the *next pending dose*, not a
+  /// cache of the schedule, so an edit that only touches the name, dosage or
+  /// instructions must leave it alone. Recomputing it on every save resets the
+  /// pointer to the first slot of the day, which skips later doses that are
+  /// still due today.
+  bool _scheduleUnchanged(
+    Medication previous, {
+    required List<String> times,
+    required String recurrence,
+    required DateTime? startDate,
+    required DateTime? endDate,
+    required List<int> days,
+  }) {
+    String signature(
+      List<String> times,
+      String recurrence,
+      DateTime? startDate,
+      DateTime? endDate,
+      List<int> days,
+    ) {
+      final sortedTimes = times.toList()..sort();
+      final sortedDays = days.toList()..sort();
+      String date(DateTime? value) =>
+          value == null ? '' : DateFormat('yyyy-MM-dd').format(value);
+      return [
+        sortedTimes.join(','),
+        recurrence,
+        date(startDate),
+        date(endDate),
+        sortedDays.join(','),
+      ].join('|');
+    }
+
+    return signature(
+          previous.scheduleTimes,
+          previous.recurrence,
+          previous.startDate,
+          previous.endDate,
+          previous.daysOfWeek,
+        ) ==
+        signature(times, recurrence, startDate, endDate, days);
+  }
 
   String _formatTimeDisplay(TimeOfDay t) {
     final period = t.hour >= 12 ? 'PM' : 'AM';
@@ -357,6 +403,18 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
           ? '${_scheduleTimes.length}x $freqLabel'
           : freqLabel;
       final isEditing = widget.existingMedication != null;
+      final existingMedication = widget.existingMedication;
+      final keepPointer =
+          existingMedication != null &&
+          existingMedication.scheduledAt != null &&
+          _scheduleUnchanged(
+            existingMedication,
+            times: timeStrings,
+            recurrence: _recurrence,
+            startDate: _startDate,
+            endDate: _isOngoing ? null : _endDate,
+            days: _selectedDays,
+          );
 
       if (isEditing) {
         await Supabase.instance.client
@@ -385,8 +443,12 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
               'recurrence': _recurrence,
               'days_of_week': _selectedDays,
               'is_active': true,
-              'scheduled_at': utcDateTime?.toIso8601String(),
-              'reminder_sent': false,
+              'timezone': await DeviceTimezone.identifier(),
+              // Keep the next-dose pointer when the timetable did not change.
+              if (!keepPointer) ...{
+                'scheduled_at': utcDateTime?.toIso8601String(),
+                'reminder_sent': false,
+              },
             })
             .eq('id', widget.existingMedication!.id);
         // final response = await Supabase.instance.client.functions.invoke(
@@ -423,6 +485,7 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
               'days_of_week': _selectedDays,
               'is_active': true,
               'scheduled_at': utcDateTime?.toIso8601String(),
+              'timezone': await DeviceTimezone.identifier(),
               'reminder_sent': false,
             })
             .select()

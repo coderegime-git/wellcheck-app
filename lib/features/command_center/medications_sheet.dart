@@ -11,6 +11,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:intl/intl.dart';
 
 import '../../main.dart';
+import '../../services/dose_logging_service.dart';
 
 class MedicationsSheet extends ConsumerStatefulWidget {
   bool? fromLeader = false;
@@ -157,7 +158,6 @@ class _MedicationsSheetState extends ConsumerState<MedicationsSheet> {
       final profile = await ref.read(currentUserProfileProvider.future);
       if (profile == null) return;
 
-      final now = DateTime.now().toUtc();
       int batteryLevel =
           100; // Safe default for simulators and aggressive background iOS policies
       try {
@@ -169,97 +169,24 @@ class _MedicationsSheetState extends ConsumerState<MedicationsSheet> {
         );
       }
 
-      // Check if there is a missed dose for this medication
-      final missed = await Supabase.instance.client
-          .from('dose_logs')
-          .select()
-          .eq('medication_id', med.id)
-          .eq('user_id', med.assignedTo)
-          .eq('status', 'missed')
-          .order('scheduled_at', ascending: false)
-          .limit(1)
-          .maybeSingle();
+      // The shared service records the exact dose slot and moves the schedule
+      // pointer to the next dose of the day instead of blindly adding a day.
+      final outcome = await DoseLoggingService.logTaken(
+        med: med,
+        familyId: profile.familyId,
+        enforceWindow: false,
+      );
 
-      if (missed != null) {
-        // Update the missed log instead of creating a new one
-        await Supabase.instance.client
-            .from('dose_logs')
-            .update({'status': 'taken', 'taken_at': now.toIso8601String()})
-            .eq('id', missed['id']);
-      } else {
-        // Normal logging when there was no missed dose
-        await Supabase.instance.client.from('dose_logs').insert({
-          'medication_id': med.id,
-          'user_id': med.assignedTo,
-          'family_id': profile.familyId,
-          'scheduled_at': now.toIso8601String(),
-          'taken_at': now.toIso8601String(),
-          'status': 'taken',
-        });
+      if (!outcome.didLog) {
+        final message = DoseLoggingService.messageForBlocked(outcome);
+        if (message != null && mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(message)));
+        }
+        return;
       }
-      final medData = await Supabase.instance.client
-          .from('medications')
-          .select('scheduled_at, recurrence, days_of_week')
-          .eq('id', med.id)
-          .single();
 
-      DateTime nextDate = DateTime.parse(medData['scheduled_at']);
-
-      switch (medData['recurrence']) {
-        case 'daily':
-          nextDate = nextDate.add(const Duration(days: 1));
-          break;
-
-        case 'every_other_day':
-          nextDate = nextDate.add(const Duration(days: 2));
-          break;
-
-        case 'weekly':
-          final days = List<int>.from(medData['days_of_week'] ?? [])..sort();
-
-          if (days.isEmpty) {
-            nextDate = nextDate.add(const Duration(days: 7));
-          } else {
-            final currentDay = nextDate.weekday % 7;
-
-            int? found;
-
-            for (final d in days) {
-              if (d > currentDay) {
-                found = d;
-                break;
-              }
-            }
-
-            found ??= days.first + 7;
-
-            nextDate = nextDate.add(Duration(days: found - currentDay));
-          }
-
-          break;
-
-        case 'monthly':
-          nextDate = DateTime(
-            nextDate.year,
-            nextDate.month + 1,
-            nextDate.day,
-            nextDate.hour,
-            nextDate.minute,
-          );
-          break;
-
-        default:
-          break;
-      }
-      await Supabase.instance.client
-          .from('medications')
-          .update({
-            'scheduled_at': nextDate.toUtc().toIso8601String(),
-
-            'reminder_sent': false,
-            'reminder_sent_at': null,
-          })
-          .eq('id', med.id);
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,

@@ -267,6 +267,7 @@ import 'package:intl/intl.dart';
 
 import '../../../main.dart';
 import '../../../services/dose_live_activity_service.dart';
+import '../../../services/dose_logging_service.dart';
 import '../../../services/dose_notification_service.dart';
 
 Future<String?> _askReason(BuildContext context) {
@@ -383,58 +384,6 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
     };
   }
 
-  DateTime _nextScheduledDate(Map<String, dynamic> medData) {
-    DateTime nextDate = DateTime.parse(medData['scheduled_at']);
-
-    switch (medData['recurrence']) {
-      case 'daily':
-        nextDate = nextDate.add(const Duration(days: 1));
-        break;
-
-      case 'every_other_day':
-        nextDate = nextDate.add(const Duration(days: 2));
-        break;
-
-      case 'weekly':
-        final days = List<int>.from(medData['days_of_week'] ?? [])..sort();
-
-        if (days.isEmpty) {
-          nextDate = nextDate.add(const Duration(days: 7));
-        } else {
-          final currentDay = nextDate.weekday % 7;
-
-          int? found;
-
-          for (final d in days) {
-            if (d > currentDay) {
-              found = d;
-              break;
-            }
-          }
-
-          found ??= days.first + 7;
-
-          nextDate = nextDate.add(Duration(days: found - currentDay));
-        }
-
-        break;
-
-      case 'monthly':
-        nextDate = DateTime(
-          nextDate.year,
-          nextDate.month + 1,
-          nextDate.day,
-          nextDate.hour,
-          nextDate.minute,
-        );
-        break;
-
-      default:
-        break;
-    }
-    return nextDate;
-  }
-
   @override
   void dispose() {
     DoseNotificationService.instance.onAction = null;
@@ -445,66 +394,22 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
     BuildContext context,
     WidgetRef ref,
     Medication med,
-    String reason,
-  ) async {
+    String reason, {
+    DateTime? doseScheduledAt,
+  }) async {
     try {
       final profile = await ref.read(currentUserProfileProvider.future);
       if (profile == null) return;
 
       final supabase = Supabase.instance.client;
 
-      final medData = await supabase
-          .from('medications')
-          .select('scheduled_at, recurrence, days_of_week')
-          .eq('id', med.id)
-          .single();
-
-      // 1. If the cron already created a 'missed' row, convert it.
-      // final updated = await supabase
-      //     .from('dose_logs')
-      //     .update({'status': 'not_taken', 'reason': reason})
-      //     .eq('medication_id', med.id)
-      //     .eq('user_id', med.assignedTo)
-      //     .eq('status', 'missed')
-      //     .select();
-      final updated = await supabase
-          .from('dose_logs')
-          .update({
-            'status': 'not_taken',
-            'reason': reason,
-            'nag_active': false, // NEW
-          })
-          .eq('medication_id', med.id)
-          .eq('user_id', med.assignedTo)
-          .eq('status', 'missed')
-          .eq('nag_active', true) // NEW
-          .select();
-      // 2. Otherwise record this upcoming dose as not taken and advance the schedule.
-      if (updated.isEmpty) {
-        final scheduledAt = DateTime.parse(
-          medData['scheduled_at'].toString(),
-        ).toUtc();
-
-        await supabase.from('dose_logs').insert({
-          'medication_id': med.id,
-          'user_id': med.assignedTo,
-          'family_id': profile.familyId,
-          'scheduled_at': scheduledAt.toIso8601String(),
-          'status': 'not_taken',
-          'reason': reason,
-        });
-
-        await supabase
-            .from('medications')
-            .update({
-              'scheduled_at': _nextScheduledDate(
-                medData,
-              ).toUtc().toIso8601String(),
-              'reminder_sent': false,
-              'reminder_sent_at': null,
-            })
-            .eq('id', med.id);
-      }
+      final outcome = await DoseLoggingService.logNotTaken(
+        med: med,
+        familyId: profile.familyId,
+        reason: reason,
+        doseScheduledAt: doseScheduledAt,
+      );
+      if (!outcome.didLog) return;
 
       await logWellEvent(supabase, {
         'family_id': profile.familyId,
@@ -569,8 +474,9 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
     WidgetRef ref,
     Medication med,
     String userId,
-    String familyId,
-  ) async {
+    String familyId, {
+    DateTime? doseScheduledAt,
+  }) async {
     try {
       final profile = await ref.read(currentUserProfileProvider.future);
       if (profile == null) return;
@@ -586,159 +492,22 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
           'Battery info not available over isolate, using default: $e',
         );
       }
-      final supabase = Supabase.instance.client;
+      final outcome = await DoseLoggingService.logTaken(
+        med: med,
+        familyId: familyId,
+        doseScheduledAt: doseScheduledAt,
+      );
 
-      // Get the CURRENT scheduled dose information
-      final medData = await supabase
-          .from('medications')
-          .select('scheduled_at, recurrence, days_of_week, reminder_sent')
-          .eq('id', med.id)
-          .single();
-      final scheduledAt = DateTime.parse(
-        medData['scheduled_at'].toString(),
-      ).toUtc();
-
-      final openMissed = await supabase
-          .from('dose_logs')
-          .select('id')
-          .eq('medication_id', med.id)
-          .eq('status', 'missed')
-          .eq('nag_active', true)
-          .isFilter('taken_at', null);
-
-      // Window checks apply only to a normal dose, not a catch-up of a missed one
-      if (openMissed.isEmpty) {
-        final loggingWindowStart = scheduledAt.subtract(
-          const Duration(hours: 1),
-        );
-        final loggingWindowEnd = scheduledAt.add(const Duration(hours: 1));
-
-        if (now.isBefore(loggingWindowStart)) {
-          final difference = loggingWindowStart.difference(now);
-          final hours = difference.inHours;
-          final minutes = difference.inMinutes % 60;
-          final seconds = difference.inSeconds % 60;
-
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  hours > 0
-                      ? 'Medication can be logged in ${hours}h ${minutes}m ${seconds}s.'
-                      : minutes > 0
-                      ? 'Medication can be logged in ${minutes}m ${seconds}s.'
-                      : 'Medication can be logged in ${seconds}s.',
-                ),
-              ),
-            );
-          }
-          return;
+      if (!outcome.didLog) {
+        final message = DoseLoggingService.messageForBlocked(outcome);
+        if (message != null && context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(message)));
         }
-
-        if (now.isAfter(loggingWindowEnd)) {
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('The medication logging window has expired.'),
-              ),
-            );
-          }
-          return;
-        }
-
-        final existingLog = await supabase
-            .from('dose_logs')
-            .select('id, status')
-            .eq('medication_id', med.id)
-            .eq('scheduled_at', scheduledAt.toIso8601String())
-            .eq('status', 'taken')
-            .maybeSingle();
-
-        if (existingLog != null) {
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Medication already recorded.')),
-            );
-          }
-          return;
-        }
+        return;
       }
-      await Supabase.instance.client.from('dose_logs').insert({
-        'medication_id': med.id,
-        'user_id': med.assignedTo,
-        'family_id': profile.familyId,
-        'scheduled_at': now.toIso8601String(),
-        'taken_at': now.toIso8601String(),
-        'status': 'taken',
-      });
 
-      if (openMissed.isNotEmpty) {
-        // Cron already moved scheduled_at. Only stop the nagging.
-        await supabase
-            .from('dose_logs')
-            .update({'nag_active': false})
-            .eq('medication_id', med.id)
-            .eq('status', 'missed')
-            .eq('nag_active', true);
-      } else {
-        DateTime nextDate = DateTime.parse(medData['scheduled_at']);
-
-        switch (medData['recurrence']) {
-          case 'daily':
-            nextDate = nextDate.add(const Duration(days: 1));
-            break;
-
-          case 'every_other_day':
-            nextDate = nextDate.add(const Duration(days: 2));
-            break;
-
-          case 'weekly':
-            final days = List<int>.from(medData['days_of_week'] ?? [])..sort();
-
-            if (days.isEmpty) {
-              nextDate = nextDate.add(const Duration(days: 7));
-            } else {
-              final currentDay = nextDate.weekday % 7;
-
-              int? found;
-
-              for (final d in days) {
-                if (d > currentDay) {
-                  found = d;
-                  break;
-                }
-              }
-
-              found ??= days.first + 7;
-
-              nextDate = nextDate.add(Duration(days: found - currentDay));
-            }
-
-            break;
-
-          case 'monthly':
-            nextDate = DateTime(
-              nextDate.year,
-              nextDate.month + 1,
-              nextDate.day,
-              nextDate.hour,
-              nextDate.minute,
-            );
-            break;
-
-          default:
-            break;
-        }
-        await Supabase.instance.client
-            .from('medications')
-            .update({
-              'scheduled_at': nextDate.toUtc().toIso8601String(),
-
-              'reminder_sent': false,
-              'reminder_sent_at': null,
-            })
-            .eq('id', med.id);
-      }
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
@@ -866,10 +635,21 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
               med: med,
               userId: profile.userId,
               familyId: profile.familyId,
-              onNotTaken: (reason) => _logNotTaken(context, ref, med, reason),
-
-              onLogDose: () =>
-                  _logDose(context, ref, med, profile.userId, profile.familyId),
+              onNotTaken: (reason, doseTime) => _logNotTaken(
+                context,
+                ref,
+                med,
+                reason,
+                doseScheduledAt: doseTime,
+              ),
+              onLogDose: (doseTime) => _logDose(
+                context,
+                ref,
+                med,
+                profile.userId,
+                profile.familyId,
+                doseScheduledAt: doseTime,
+              ),
             );
           }).toList(),
         );
@@ -1032,8 +812,8 @@ class _ActionItemConsumer extends ConsumerStatefulWidget {
   final Medication med;
   final String userId;
   final String familyId;
-  final Future<void> Function() onLogDose;
-  final Future<void> Function(String reason) onNotTaken;
+  final Future<void> Function(DateTime doseTime) onLogDose;
+  final Future<void> Function(String reason, DateTime doseTime) onNotTaken;
 
   const _ActionItemConsumer({
     super.key,
@@ -1053,7 +833,7 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
   bool _isLogging = false;
   bool _isSkipping = false;
 
-  Future<void> _handleNotTaken() async {
+  Future<void> _handleNotTaken(DateTime doseTime) async {
     if (_isLogging || _isSkipping) return;
 
     final reason = await _askReason(context);
@@ -1061,24 +841,52 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
 
     setState(() => _isSkipping = true);
     try {
-      await widget.onNotTaken(reason);
+      await widget.onNotTaken(reason, doseTime);
     } finally {
       if (mounted) setState(() => _isSkipping = false);
     }
   }
 
-  Future<void> _handleLogDose() async {
+  Future<void> _handleLogDose(DateTime doseTime) async {
     if (_isLogging) return;
 
     setState(() => _isLogging = true);
 
     try {
-      await widget.onLogDose();
+      await widget.onLogDose(doseTime);
     } finally {
       if (mounted) {
         setState(() => _isLogging = false);
       }
     }
+  }
+
+  /// "yesterday" / "on Nov 27" / "today" for a missed dose.
+  String _missedDayLabel(DateTime doseLocal, DateTime now) {
+    final days = DateTime(now.year, now.month, now.day)
+        .difference(DateTime(doseLocal.year, doseLocal.month, doseLocal.day))
+        .inDays;
+    if (days <= 0) return 'today';
+    if (days == 1) return 'yesterday';
+    return 'on ${DateFormat.MMMd().format(doseLocal)}';
+  }
+
+  String _missedHeader(DateTime doseLocal, DateTime now) {
+    final days = DateTime(now.year, now.month, now.day)
+        .difference(DateTime(doseLocal.year, doseLocal.month, doseLocal.day))
+        .inDays;
+    return days <= 0 ? 'MISSED MEDICATION' : 'MISSED DOSE';
+  }
+
+  /// Time only for today's dose, date and time for an older one.
+  String _doseSlotLabel(DateTime doseLocal, DateTime now) {
+    final sameDay =
+        doseLocal.year == now.year &&
+        doseLocal.month == now.month &&
+        doseLocal.day == now.day;
+    return sameDay
+        ? DateFormat.jm().format(doseLocal)
+        : DateFormat.MMMd().add_jm().format(doseLocal);
   }
 
   @override
@@ -1121,18 +929,33 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
         //
         //   return bTime.compareTo(aTime);
         // });
-        final takenAfter = medicationLogs
-            .where((l) => l.status == 'taken' && l.takenAt != null)
+        // A missed dose stays actionable until that same slot is answered with
+        // a 'taken' or 'not_taken' row. Taking a *later* dose does not resolve
+        // it, so a dose missed yesterday still offers Log / Skip when the app
+        // is opened the next day.
+        final answeredSlots = medicationLogs
+            .where(
+              (l) =>
+                  (l.status == 'taken' || l.status == 'not_taken') &&
+                  l.scheduledAt != null,
+            )
+            .map((l) => l.scheduledAt!)
             .toList();
 
-        final missedToday = medicationLogs.where((l) {
+        const slotTolerance = Duration(minutes: 2);
+        // Old enough misses are left in history instead of nagging forever.
+        final oldestUnresolved = now.subtract(const Duration(days: 7));
+
+        final missedDoses = medicationLogs.where((l) {
           if (l.status != 'missed' || l.scheduledAt == null) return false;
           final due = l.scheduledAt!;
-          // still pending if nothing was taken at/after the due time
-          return !takenAfter.any((t) => !t.takenAt!.isBefore(due));
+          if (due.isBefore(oldestUnresolved)) return false;
+          return !answeredSlots.any(
+            (slot) => slot.difference(due).abs() <= slotTolerance,
+          );
         }).toList()..sort((a, b) => b.scheduledAt!.compareTo(a.scheduledAt!));
 
-        final isMissedToday = missedToday.isNotEmpty;
+        final isMissedToday = missedDoses.isNotEmpty;
         // final takenAfter = medicationLogs
         //     .where((l) => l.status == 'taken' && l.takenAt != null)
         //     .toList();
@@ -1209,60 +1032,38 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
         // if (isTakenToday) {
         //   return const SizedBox.shrink();
         // }
-        if (isTakenToday && !isMissedToday) {
-          return const SizedBox.shrink();
-        }
-        // final nextDose = med.nextDoseToday;
-        //
-        // // Keep today's missed dose visible.
-        // if (nextDose == null && !isMissedToday) {
-        //   return const SizedBox.shrink();
-        // }
-        //
-        // final DateTime displayDoseTime = isMissedToday
-        //     ? missedToday.first.scheduledAt!
-        //     : nextDose!;
-        //
-        // final diff = displayDoseTime.difference(now).inMinutes;
-        //
-        // // Show from 1 hour before the scheduled time until logged.
-        // if (!isMissedToday && diff > 60) {
-        //   return const SizedBox.shrink();
-        // }
-        //
-        // final isOverdue = isMissedToday || diff <= 0;
-        const graceWindow = Duration(minutes: 5);
-        DateTime? graceDose = med.nextDoseToday;
+        // The earliest dose today that has not been taken or skipped yet.
+        // Null means every dose scheduled for today is done, so the card stays
+        // hidden until the next scheduled dose.
+        final pendingToday = med.nextUnloggedDoseForDate(now, medicationLogs);
 
-        // Dose that was due within the last 5 min and isn't logged/missed yet
-        if (graceDose == null && med.scheduledAt != null) {
-          final due = med.scheduledAt!.toLocal();
-          if (!now.isBefore(due) && now.isBefore(due.add(graceWindow))) {
-            graceDose = due;
-          }
-        } // see section 2
+        // Oldest missed dose that was never answered, from any recent day.
+        final DateTime? earliestMissed = isMissedToday
+            ? missedDoses.last.scheduledAt
+            : null;
 
-        if (graceDose == null && !isMissedToday) {
+        if (pendingToday == null && earliestMissed == null) {
           return const SizedBox.shrink();
         }
 
-        final DateTime displayDoseTime = isMissedToday
-            ? missedToday.first.scheduledAt!
-            : graceDose!;
+        final DateTime displayDoseTime =
+            earliestMissed != null &&
+                (pendingToday == null || earliestMissed.isBefore(pendingToday))
+            ? earliestMissed
+            : pendingToday!;
+
+        final isMissedDose =
+            earliestMissed != null && !earliestMissed.isAfter(displayDoseTime);
 
         final diff = displayDoseTime.difference(now).inMinutes;
 
-        // Hide only if it's more than 1h away, or it's past the grace window
-        // and no missed row exists (cron will create it)
-        if (!isMissedToday && diff > 60) {
+        // Show missed doses regardless of the next scheduled dose. Otherwise
+        // show only an overdue dose or one due within the next hour.
+        if (!isMissedDose && diff > 60) {
           return const SizedBox.shrink();
         }
 
-        final isOverdue = isMissedToday || diff <= 0;
-        final inGrace =
-            isOverdue &&
-            !isMissedToday &&
-            now.isBefore(displayDoseTime.add(graceWindow));
+        final isOverdue = isMissedDose || diff <= 0;
         return Container(
           margin: const EdgeInsets.only(bottom: 16),
           padding: const EdgeInsets.all(16),
@@ -1289,7 +1090,9 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    isMissedToday ? 'MISSED MEDICATION' : 'ACTION REQUIRED',
+                    isMissedDose
+                        ? _missedHeader(displayDoseTime.toLocal(), now)
+                        : 'ACTION REQUIRED',
                     style: TextStyle(
                       color: isOverdue
                           ? ShieldColors.alertRed
@@ -1303,8 +1106,9 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
               ),
               const SizedBox(height: 12),
               Text(
-                isMissedToday
-                    ? 'You missed ${med.medicationName} today'
+                isMissedDose
+                    ? 'You missed ${med.medicationName} '
+                          '${_missedDayLabel(displayDoseTime.toLocal(), now)}'
                     : 'Time to take ${med.medicationName}',
                 style: const TextStyle(
                   fontWeight: FontWeight.bold,
@@ -1314,7 +1118,7 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
               ),
               Text(
                 '${med.dosage} · Scheduled for '
-                '${DateFormat.jm().format(displayDoseTime.toLocal())}',
+                '${_doseSlotLabel(displayDoseTime.toLocal(), now)}',
                 style: const TextStyle(color: Colors.black87),
               ),
               if (med.instructions?.isNotEmpty == true)
@@ -1335,7 +1139,7 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
                   // onPressed: _isLogging ? null : _handleLogDose,
                   onPressed: (_isLogging || _isSkipping)
                       ? null
-                      : _handleLogDose,
+                      : () => _handleLogDose(displayDoseTime),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: ShieldColors.activeTeal,
                     foregroundColor: Colors.white,
@@ -1371,7 +1175,7 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
                 child: OutlinedButton.icon(
                   onPressed: (_isLogging || _isSkipping)
                       ? null
-                      : _handleNotTaken,
+                      : () => _handleNotTaken(displayDoseTime),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: ShieldColors.alertRed,
                     side: const BorderSide(color: ShieldColors.alertRed),
