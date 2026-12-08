@@ -1,6 +1,16 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
+// Grace window after the scheduled time. The app keeps showing "Time to check
+// in!" for this long and only then shows the missed card, so the family alert
+// must fire at the same point. Keep in sync with
+// Constants.checkInGracePeriod in lib/config/constants.dart.
+const MISSED_GRACE_MINUTES = 15;
+
+// Emergency escalation repeats at this gap until the check-in is resolved.
+// The cron runs about once a minute, so 1 = one escalation per run.
+const EMERGENCY_REPEAT_MINUTES = 1;
+
 // ---------- helpers ----------
 
 function computeNextOccurrence(schedule: any): Date | null {
@@ -87,13 +97,26 @@ serve(async () => {
 
     const now = new Date();
     const reminderTime = new Date(now.getTime() + 2 * 60 * 1000).toISOString();
-    const missedThreshold = new Date(now.getTime() - 1 * 60 * 1000).toISOString();
-    const emergencyThreshold = new Date(now.getTime() - 1 * 60 * 1000).toISOString();
+    // Only call it missed once the grace window has passed — before that the
+    // user still sees "Time to check in!" and the family is not alerted.
+    const missedThreshold = new Date(
+      now.getTime() - MISSED_GRACE_MINUTES * 60 * 1000
+    ).toISOString();
+    // First emergency escalation 1 minute after the missed alert.
+    const emergencyThreshold = new Date(
+      now.getTime() - (MISSED_GRACE_MINUTES + EMERGENCY_REPEAT_MINUTES) * 60 * 1000
+    ).toISOString();
 
     console.log("Current UTC:", now.toISOString());
     console.log("Reminder cutoff:", reminderTime);
-    console.log("Missed cutoff (1 min):", missedThreshold);
-    console.log("Emergency cutoff (5 min):", emergencyThreshold);
+    console.log(
+      `Missed cutoff (${MISSED_GRACE_MINUTES} min grace):`,
+      missedThreshold
+    );
+    console.log(
+      `Emergency cutoff (${MISSED_GRACE_MINUTES + EMERGENCY_REPEAT_MINUTES} min):`,
+      emergencyThreshold
+    );
 
     // ---------- Stage 1: upcoming reminders (unchanged) ----------
     const { data: schedules, error: reminderError } = await supabase
@@ -126,10 +149,11 @@ serve(async () => {
         .eq("id", schedule.id);
     }
 
-    // ---------- Stage 2: Tier 1 — missed by 1 min ----------
+    // ---------- Stage 2: Tier 1 — missed after the grace window ----------
     // Notifies assigned user + leader/monitor, and tells the ASSIGNED USER's
     // device to start the nonstop alarm. Does NOT advance the schedule yet —
-    // scheduled_at must stay put so Stage 3 can still catch it at the 5 min mark.
+    // scheduled_at must stay put so Stage 3 can still catch it at the
+    // escalation mark (grace + 5 min).
     const { data: missedSchedules, error: missedError } = await supabase
       .from("checkin_schedules")
       .select("*")
@@ -225,10 +249,13 @@ if (checkInError) {
         .eq("id", schedule.id);
     }
 
-    // ---------- Stage 3: repeating emergency escalation every 5 min ----------
-// Fires at 5 min, then every 5 min again, until the schedule is resolved
-// (is_completed=true, or scheduled_at moved into the future by a check-in).
-const emergencyRepeatCutoff = new Date(now.getTime() - 1 * 60 * 1000).toISOString();
+    // ---------- Stage 3: repeating emergency escalation every 1 min ----------
+// Fires 1 min after the missed alert, then every minute again, until the
+// schedule is resolved (is_completed=true, or scheduled_at moved into the
+// future by a check-in).
+const emergencyRepeatCutoff = new Date(
+  now.getTime() - EMERGENCY_REPEAT_MINUTES * 60 * 1000
+).toISOString();
 
 const { data: emergencySchedules, error: emergencyError } = await supabase
   .from("checkin_schedules")

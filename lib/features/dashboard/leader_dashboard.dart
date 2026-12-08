@@ -3602,6 +3602,11 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                                     'scheduled_at': nextDate!.toIso8601String(),
                                     'reminder_sent': false,
                                     'reminder_sent_at': null,
+                                    // A late check-in must not mute the next
+                                    // occurrence's missed/emergency alerts.
+                                    'missed_alert_sent': false,
+                                    'missed_alert_sent_at': null,
+                                    'last_emergency_alert_at': null,
                                   }
                                 : isDue
                                 ? {

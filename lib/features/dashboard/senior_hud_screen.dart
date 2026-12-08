@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:well_check_v3/config/constants.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/data/safety_repository.dart';
@@ -88,6 +89,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   DateTime? _acknowledgedDue;
   Timer? _dueTimer;
   DateTime? _dueTimerTarget;
+  // Rebuilds once the grace window after a due check-in ends, so the friendly
+  // nudge turns into the missed card without waiting for the server row.
+  Timer? _graceTimer;
   String? _avatarDisplayUrl;
 
   //late final Life360LocationService locationService;
@@ -151,6 +155,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
     // locationService.dispose();
     _sosTimer?.cancel();
     _dueTimer?.cancel();
+    _graceTimer?.cancel();
     _pulseController.dispose();
     _speech.stop();
     _tts.stop();
@@ -185,6 +190,133 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       _dueTimer = null;
       _dueTimerTarget = null;
     });
+    _armGraceTimer(nextCheckin);
+  }
+
+  /// True while the check-in is past its time but still inside the grace
+  /// window, where we nudge instead of calling it missed.
+  bool get _inGracePeriod {
+    final due = _localDue;
+    if (due == null) return false;
+    return DateTime.now().isBefore(due.add(Constants.checkInGracePeriod));
+  }
+
+  void _armGraceTimer(DateTime due) {
+    _graceTimer?.cancel();
+    final remaining =
+        due.add(Constants.checkInGracePeriod).difference(DateTime.now());
+    if (remaining <= Duration.zero) return;
+    _graceTimer = Timer(remaining, () {
+      if (!mounted) return;
+      // Only a rebuild: _inGracePeriod is derived from _localDue, so the build
+      // now falls through to the missed card.
+      setState(() {});
+    });
+  }
+
+  /// Completes the due check-in from the grace card. _performCheckIn reports
+  /// failures with a snackbar and only clears _localDue on success, so the
+  /// confirmation is shown exactly when the check-in actually landed.
+  Future<void> _graceCheckIn() async {
+    await _performCheckIn();
+    if (mounted && _localDue == null) showCheckInSuccess(context);
+  }
+
+  /// Shown from the scheduled time until the grace window runs out. The harsh
+  /// "missed" wording only appears after the grace period, which is also when
+  /// the cron alerts the family.
+  Widget _timeToCheckInCard() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16, right: 12, left: 12, top: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.05),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              color: ShieldColors.tealWash,
+            ),
+            child: const Icon(
+              Icons.alarm,
+              color: ShieldColors.activeTeal,
+              size: 46,
+            ),
+          ),
+          const SizedBox(height: 18),
+          const Text(
+            'Time to check in!',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 30,
+              height: 1.2,
+              fontWeight: FontWeight.w800,
+              color: ShieldColors.activeTeal,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Tap below to let your family know you are okay. This is only '
+            'marked as missed after ${Constants.checkInGracePeriod.inMinutes} '
+            'minutes.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 15,
+              height: 1.35,
+              color: Colors.grey.shade700,
+            ),
+          ),
+          const SizedBox(height: 20),
+          GestureDetector(
+            onTap: _isCheckingIn ? null : () => _graceCheckIn(),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+              decoration: BoxDecoration(
+                color: ShieldColors.activeTeal,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: _isCheckingIn
+                  ? const Center(
+                      child: CircularProgressIndicator(color: Colors.white),
+                    )
+                  : const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.check_circle_outline,
+                          size: 30,
+                          color: Colors.white,
+                        ),
+                        SizedBox(width: 12),
+                        Text(
+                          'CHECK IN NOW',
+                          style: TextStyle(
+                            fontSize: 24,
+                            letterSpacing: 0.8,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   /// Keeps a single subscription to the check-in schedules per user. Creating
@@ -828,6 +960,15 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       _missedStream = streamMissedCheckIns(profile.userId);
 
       if (mounted) {
+        setState(() {
+          // The occurrence is resolved; don't leave the due card open on it.
+          _acknowledgedDue = _localDue;
+          _localDue = null;
+          _graceTimer?.cancel();
+        });
+      }
+
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -1377,6 +1518,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       setState(() {
         _acknowledgedDue = _localDue;
         _localDue = null;
+        _graceTimer?.cancel();
         missedCheckIn = null;
         notesController.clear();
         imOkayLoad = false;
@@ -1691,6 +1833,13 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                   if (missed.isEmpty && !locallyDue) {
                                     missedCheckIn = null;
                                     return const SizedBox();
+                                  }
+
+                                  // Inside the grace window nothing has been
+                                  // missed yet: nudge with the friendly card.
+                                  if (locallyDue && _inGracePeriod) {
+                                    missedCheckIn = null;
+                                    return _timeToCheckInCard();
                                   }
 
                                   // The card can be shown before the server

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:well_check_v3/config/constants.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 import 'package:well_check_v3/core/data/safety_repository.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
@@ -45,9 +46,11 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   bool isLoad = true;
   bool emergencyLoad = false;
   bool isCheckIn = false;
+
   // Per-medication in-flight tracking: logging one dose must not block the
   // other medications while its notification/push work finishes.
   final Set<String> _loggingMedicationIds = <String>{};
+
   bool _isLoggingMed(String medId) => _loggingMedicationIds.contains(medId);
   late Stream<List<Map<String, dynamic>>> _missedStream;
   String? _schedulesKey;
@@ -61,6 +64,10 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   DateTime? _acknowledgedDue;
   Timer? _dueTimer;
   DateTime? _dueTimerTarget;
+
+  // Rebuilds once the grace window after a due check-in ends, so the friendly
+  // nudge turns into the missed card without waiting for the server row.
+  Timer? _graceTimer;
   Map<String, dynamic>? missedCheckIn;
   bool imOkayLoad = false;
   final notesController = TextEditingController();
@@ -113,6 +120,183 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       _dueTimer = null;
       _dueTimerTarget = null;
     });
+    _armGraceTimer(nextCheckin);
+  }
+
+  /// True while the check-in is past its time but still inside the grace
+  /// window, where we nudge instead of calling it missed.
+  bool get _inGracePeriod {
+    final due = _localDue;
+    if (due == null) return false;
+    return DateTime.now().isBefore(due.add(Constants.checkInGracePeriod));
+  }
+
+  void _armGraceTimer(DateTime due) {
+    _graceTimer?.cancel();
+    final remaining = due
+        .add(Constants.checkInGracePeriod)
+        .difference(DateTime.now());
+    if (remaining <= Duration.zero) return;
+    _graceTimer = Timer(remaining, () {
+      if (!mounted) return;
+      // Only a rebuild: _inGracePeriod is derived from _localDue, so the build
+      // now falls through to the missed card.
+      setState(() {});
+    });
+  }
+
+  /// Completes the due check-in from the grace card, without leaving the
+  /// dashboard, then resolves the schedule so the card clears.
+  Future<void> _graceCheckIn() async {
+    if (isCheckIn) return;
+    setState(() => isCheckIn = true);
+    double lat = 0.0;
+    double lng = 0.0;
+    try {
+      final profile = await ref.read(currentUserProfileProvider.future);
+      if (profile == null) return;
+      try {
+        final pos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.medium,
+          ),
+          timeLimit: const Duration(seconds: 8),
+        );
+        lat = pos.latitude;
+        lng = pos.longitude;
+      } catch (_) {}
+      await ref
+          .read(safetyRepositoryProvider)
+          .submitPulse(
+            familyId: profile.familyId,
+            latitude: lat,
+            longitude: lng,
+            batteryLevel: 100,
+            type: 'check_in',
+          );
+      await Supabase.instance.client.from('check_ins').insert({
+        'family_id': profile.familyId,
+        'user_id': profile.userId,
+        'latitude': lat,
+        'longitude': lng,
+        'status_message': 'Scheduled check-in completed',
+      });
+      await _resolveDueSchedules(profile.userId);
+      _missedStream = streamMissedCheckIns(profile.userId);
+
+      if (!mounted) return;
+      setState(() {
+        _acknowledgedDue = _localDue;
+        _localDue = null;
+        _graceTimer?.cancel();
+      });
+      showCheckInSuccess(context);
+      ref.invalidate(safetyRepositoryProvider);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Check-in failed: $e')));
+    } finally {
+      if (mounted) setState(() => isCheckIn = false);
+    }
+  }
+
+  /// Shown from the scheduled time until the grace window runs out. The harsh
+  /// "missed" wording only appears after the grace period, which is also when
+  /// the cron alerts the family.
+  Widget _timeToCheckInCard() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16, right: 6, left: 6, top: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.05),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              color: ShieldColors.tealWash,
+            ),
+            child: const Icon(
+              Icons.alarm,
+              color: ShieldColors.activeTeal,
+              size: 46,
+            ),
+          ),
+          const SizedBox(height: 18),
+          const Text(
+            'Time to check in!',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 30,
+              height: 1.2,
+              fontWeight: FontWeight.w800,
+              color: ShieldColors.activeTeal,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Tap below to let your family know you are okay. This is only '
+            'marked as missed after ${Constants.checkInGracePeriod.inMinutes} '
+            'minutes.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 15,
+              height: 1.35,
+              color: Colors.grey.shade700,
+            ),
+          ),
+          const SizedBox(height: 20),
+          GestureDetector(
+            onTap: isCheckIn ? null : () => _graceCheckIn(),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+              decoration: BoxDecoration(
+                color: ShieldColors.activeTeal,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: isCheckIn
+                  ? const Center(
+                      child: CircularProgressIndicator(color: Colors.white),
+                    )
+                  : const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.check_circle_outline,
+                          size: 30,
+                          color: Colors.white,
+                        ),
+                        SizedBox(width: 12),
+                        Text(
+                          'CHECK IN NOW',
+                          style: TextStyle(
+                            fontSize: 24,
+                            letterSpacing: 0.8,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Stream<List<Map<String, dynamic>>> _getZonesStream(
@@ -145,6 +329,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
     // locationService.dispose();
     _sosTimer?.cancel();
     _dueTimer?.cancel();
+    _graceTimer?.cancel();
     super.dispose();
   }
 
@@ -402,6 +587,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       setState(() {
         _acknowledgedDue = _localDue;
         _localDue = null;
+        _graceTimer?.cancel();
         missedCheckIn = null;
         notesController.clear();
         imOkayLoad = false;
@@ -1638,6 +1824,13 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                       return const SizedBox();
                                     }
 
+                                    // Inside the grace window nothing has been
+                                    // missed yet: nudge with the friendly card.
+                                    if (locallyDue && _inGracePeriod) {
+                                      missedCheckIn = null;
+                                      return _timeToCheckInCard();
+                                    }
+
                                     // The card can be shown before the server
                                     // writes the missed row; only the server
                                     // row carries the family id, which
@@ -2588,6 +2781,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                             setState(() {
                                               _acknowledgedDue = _localDue;
                                               _localDue = null;
+                                              _graceTimer?.cancel();
                                               isCheckIn = false;
                                             });
                                             if (context.mounted) {
@@ -3630,6 +3824,10 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                     'scheduled_at': nextDate!.toIso8601String(),
                     'reminder_sent': false,
                     'reminder_sent_at': null,
+                    // A late check-in must not mute the next occurrence.
+                    'missed_alert_sent': false,
+                    'missed_alert_sent_at': null,
+                    'last_emergency_alert_at': null,
                   }
                 : isWithin5MinEarly
                 ? {
