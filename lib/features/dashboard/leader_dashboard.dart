@@ -26,6 +26,7 @@ import 'package:well_check_v3/features/dashboard/widgets/shield_member_card.dart
 import 'package:well_check_v3/features/dashboard/widgets/invite_member_dialog.dart';
 import 'package:well_check_v3/features/dashboard/widgets/command_center_sheet.dart';
 import 'package:well_check_v3/features/dashboard/widgets/ai_wellness_card.dart';
+import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 import 'package:well_check_v3/features/profile/profile_settings_view.dart';
 import 'package:well_check_v3/features/tools/safe_zone_config_screen.dart';
 
@@ -51,6 +52,22 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
   Timer? _sosTimer;
   bool isLoad = true;
   Stream<List<Map<String, dynamic>>>? _locationStream;
+  String? _schedulesKey;
+  Stream<List<Map<String, dynamic>>>? _schedulesStream;
+
+  // The cache-buster is stamped once per avatar URL instead of on every build,
+  // otherwise a new image URL is requested on each rebuild (avatar blinks).
+  String? _avatarSourceUrl;
+  String? _avatarDisplayUrl;
+
+  String? _stampedAvatar(String? url) {
+    if (url == null || url.isEmpty) return null;
+    if (url != _avatarSourceUrl) {
+      _avatarSourceUrl = url;
+      _avatarDisplayUrl = '$url?t=${DateTime.now().millisecondsSinceEpoch}';
+    }
+    return _avatarDisplayUrl;
+  }
 
   Future<bool> showHealthPermissionDialog(BuildContext context) async {
     return await showDialog<bool>(
@@ -768,15 +785,14 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
                       children: [
                         profileAsync.when(
                           data: (profile) {
-                            print(profile!.avatarUrl);
-                            print("avatarUrl");
-                            return profile != null && profile!.avatarUrl != null
+                            final avatarUrl = _stampedAvatar(profile?.avatarUrl);
+                            return avatarUrl != null
                                 ? CircleAvatar(
                                     radius: 35,
                                     backgroundColor: ShieldColors.activeTeal,
 
                                     backgroundImage: CachedNetworkImageProvider(
-                                      '${profile!.avatarUrl}?t=${DateTime.now().millisecondsSinceEpoch}',
+                                      avatarUrl,
                                     ),
                                   )
                                 : CircleAvatar(
@@ -1085,11 +1101,13 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
                               const NotTakenAcknowledgeCard(),
 
                               StreamBuilder<List<Map<String, dynamic>>>(
-                                stream: safetyRepo.streamLeaderSchedules(
+                                stream: _leaderSchedulesStream(
+                                  safetyRepo,
                                   profile.familyId,
                                 ),
                                 builder: (context, snapshot) {
-                                  final schedules = snapshot.data ?? [];
+                                  final schedules =
+                                      snapshot.data ?? const [];
                                   // print("schedules");
                                   // print(schedules);
                                   if (schedules.isEmpty) {
@@ -1101,18 +1119,9 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
                                   Map<String, dynamic>? selectedSchedule;
                                   String assignedUser = '';
                                   for (final s in schedules) {
-                                    print(s);
-                                    print('checkin_time');
-                                    final time = s['checkin_time'];
                                     final name = s['assigned_user_name'];
 
                                     final next = _getNextCheckinTime(s);
-                                    print(
-                                      'ID=${s['id']} '
-                                      'recurrence=${s['recurrence']} '
-                                      'scheduled_at=${s['scheduled_at']} '
-                                      'next=$next',
-                                    );
 
                                     if (next == null) continue;
                                     if (nextCheckin == null ||
@@ -1122,11 +1131,6 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
                                       assignedUser = name;
                                     }
                                   }
-                                  print(
-                                    'SELECTED: ${selectedSchedule?['id']} '
-                                    '${selectedSchedule?['recurrence']} '
-                                    '$nextCheckin',
-                                  );
                                   if (nextCheckin == null ||
                                       selectedSchedule == null) {
                                     return const SizedBox.shrink();
@@ -1135,7 +1139,6 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
                                   final scheduleId = selectedSchedule['id'];
                                   final assignedUserId =
                                       selectedSchedule['assigned_user_id'];
-                                  print("nextCheckin$nextCheckin");
                                   return _NextCheckinCard(
                                     nextCheckin: nextCheckin,
                                     profile: profileAsync.value,
@@ -1670,21 +1673,16 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
                               ),
                               const SizedBox(height: 16),
 
-                              StreamBuilder<List<Map<String, dynamic>>>(
+                              _StickyListStream(
                                 stream: safetyRepo.streamActiveMembers(
                                   profile.familyId,
                                 ),
-                                builder: (context, memberSnapshot) {
-                                  if (memberSnapshot.connectionState ==
-                                          ConnectionState.waiting &&
-                                      !_sosCountdownActive) {
-                                    return const Center(
-                                      child: CircularPulseIndicator(),
-                                    );
-                                  }
-
-                                  final members = memberSnapshot.data ?? [];
-
+                                loading: const Center(
+                                  child: CircularPulseIndicator(),
+                                ),
+                                retryMessage:
+                                    'Could not load your family members.',
+                                builder: (context, members) {
                                   if (members.isEmpty) {
                                     return const Text(
                                       'No members found. Invite some!',
@@ -1965,12 +1963,31 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
     );
   }
 
+  /// Keeps a single subscription to the family's check-in schedules. Creating
+  /// the stream inside build() re-subscribed to realtime on every rebuild, so
+  /// the countdown card vanished whenever the subscription was re-created or
+  /// the realtime channel errored out.
+  Stream<List<Map<String, dynamic>>> _leaderSchedulesStream(
+    SafetyRepository safetyRepo,
+    String familyId,
+  ) {
+    if (_schedulesKey != familyId || _schedulesStream == null) {
+      _schedulesKey = familyId;
+      _schedulesStream = safetyRepo.streamLeaderSchedules(familyId);
+    }
+    return _schedulesStream!;
+  }
+
   DateTime? _getNextCheckinTime(Map<String, dynamic> schedule) {
+    // Occurrences that are already due stay visible (countdown at 00:00) so
+    // the card does not disappear the second the check-in window opens.
+    final staleCutoff = DateTime.now().subtract(const Duration(hours: 24));
+
     // use next generated occurrence if available
     if (schedule['scheduled_at'] != null) {
       final next = DateTime.parse(schedule['scheduled_at']).toLocal();
 
-      if (next.isBefore(DateTime.now())) {
+      if (next.isBefore(staleCutoff)) {
         return null;
       }
 
@@ -1994,7 +2011,7 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
       minute,
     );
 
-    if (checkin.isBefore(DateTime.now())) {
+    if (checkin.isBefore(staleCutoff)) {
       return null;
     }
 
@@ -2021,15 +2038,11 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
             ],
           ),
           const SizedBox(height: 16),
-          StreamBuilder<List<Map<String, dynamic>>>(
+          _StickyListStream(
             stream: safetyRepo.streamFamilyEvents(familyId),
-            builder: (context, eventSnapshot) {
-              if (eventSnapshot.connectionState == ConnectionState.waiting &&
-                  !_sosCountdownActive) {
-                return const Center(child: CircularProgressIndicator());
-              }
-
-              final events = eventSnapshot.data ?? [];
+            loading: const Center(child: CircularProgressIndicator()),
+            retryMessage: 'Could not load recent activity.',
+            builder: (context, events) {
               if (events.isEmpty) {
                 return const Padding(
                   padding: EdgeInsets.symmetric(vertical: 32),
@@ -2297,6 +2310,107 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
       trailing: Text(
         timeAgo,
         style: const TextStyle(color: ShieldColors.textLabel, fontSize: 11),
+      ),
+    );
+  }
+}
+
+/// Shows the last successful rows of a realtime stream while it reconnects.
+///
+/// A raw [StreamBuilder] drops `snapshot.data` as soon as the realtime channel
+/// errors or closes (network blip, app resumed from a notification, channel
+/// timeout), which made the lists fall back to "No members found. Invite
+/// some!" / "No recent activity yet" even though the family had data.
+class _StickyListStream extends StatefulWidget {
+  const _StickyListStream({
+    required this.stream,
+    required this.builder,
+    required this.loading,
+    required this.retryMessage,
+  });
+
+  final Stream<List<Map<String, dynamic>>> stream;
+  final Widget Function(BuildContext context, List<Map<String, dynamic>> rows)
+  builder;
+  final Widget loading;
+  final String retryMessage;
+
+  @override
+  State<_StickyListStream> createState() => _StickyListStreamState();
+}
+
+class _StickyListStreamState extends State<_StickyListStream> {
+  StreamSubscription<List<Map<String, dynamic>>>? _sub;
+  List<Map<String, dynamic>>? _rows;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _listen();
+  }
+
+  @override
+  void didUpdateWidget(covariant _StickyListStream oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.stream != widget.stream) {
+      _listen();
+    }
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  void _listen() {
+    _sub?.cancel();
+    _sub = widget.stream.listen(
+      (rows) {
+        if (!mounted) return;
+        setState(() {
+          _rows = rows;
+          _failed = false;
+        });
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!mounted) return;
+        // Keep whatever we already rendered instead of blanking the list.
+        setState(() => _failed = true);
+      },
+      onDone: () {
+        if (!mounted) return;
+        setState(() => _failed = true);
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = _rows;
+    if (rows != null) return widget.builder(context, rows);
+
+    if (!_failed) return widget.loading;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 32),
+      child: Center(
+        child: Column(
+          children: [
+            const Icon(Icons.cloud_off, size: 40, color: Colors.grey),
+            const SizedBox(height: 8),
+            Text(
+              widget.retryMessage,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: ShieldColors.textLabel),
+            ),
+            TextButton(
+              onPressed: () => setState(_listen),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -3242,7 +3356,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                       ),
                     ),
                     onPressed: () async {
-                      print("isLoad$isLoad");
                       if (isLoad) return;
                       if (widget.profile == null) return;
                       setState(() {
@@ -3360,12 +3473,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                       ).toUtc();
                       final nowUtc = DateTime.now().toUtc();
 
-                      print("🕐 nowUtc: $nowUtc");
-                      print("🕐 scheduledAtUtc: $scheduledAtUtc");
-                      print(
-                        "🕐 diff: ${scheduledAtUtc.difference(nowUtc).inMinutes} mins away",
-                      );
-
                       // ── Within 5 min early window? ───────────────────────────────────
                       final isWithin5MinEarly =
                           nowUtc.isAfter(
@@ -3374,14 +3481,19 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                           nowUtc.isBefore(
                             scheduledAtUtc.add(const Duration(minutes: 1)),
                           );
-                      print("away11");
+                      // A tap after the due time still counts: it closes this
+                      // occurrence instead of leaving the card stuck at 00:00
+                      // with no way to complete the check-in.
+                      final isLate = nowUtc.isAfter(
+                        scheduledAtUtc.add(const Duration(minutes: 1)),
+                      );
+                      final isDue = isWithin5MinEarly || isLate;
                       final isRecurring =
-                          isWithin5MinEarly &&
+                          isDue &&
                           (recurrence == 'daily' ||
                               recurrence == 'every_other_day' ||
                               recurrence == 'weekly' ||
                               recurrence == 'monthly');
-                      print("away12");
 
                       // ── Insert check_in ──────────────────────────────────────────────
                       await Supabase.instance.client.from('check_ins').insert({
@@ -3393,7 +3505,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                             ? "Scheduled check-in completed"
                             : "Manual check-in",
                       });
-                      print("away13");
 
                       // ── Insert well_event ────────────────────────────────────────────
                       await Supabase.instance.client
@@ -3413,7 +3524,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                             'longitude': lng,
                             'battery_level': level,
                           });
-                      print("away14");
 
                       // ── Compute next date if recurring ───────────────────────────────
                       // ❌ DELETE the old `final schedule = ...` fetch here — REMOVE IT
@@ -3422,59 +3532,64 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                       DateTime? nextDate;
 
                       if (isRecurring) {
-                        nextDate =
+                        var next =
                             scheduledAtUtc; // ✅ reuse already fetched value
 
-                        switch (recurrence) {
-                          // continues below...
-                          case 'daily':
-                            nextDate = nextDate.add(const Duration(days: 1));
-                            break;
+                        // Roll forward until the next occurrence is in the
+                        // future, so a late check-in never leaves a schedule
+                        // pointing at a time that already passed.
+                        do {
+                          switch (recurrence) {
+                            // continues below...
+                            case 'daily':
+                              next = next.add(const Duration(days: 1));
+                              break;
 
-                          case 'every_other_day':
-                            nextDate = nextDate.add(const Duration(days: 2));
-                            break;
+                            case 'every_other_day':
+                              next = next.add(const Duration(days: 2));
+                              break;
 
-                          case 'weekly':
-                            final days = List<int>.from(
-                              fullSchedule['days_of_week'] ?? [],
-                            );
+                            case 'weekly':
+                              final days = List<int>.from(
+                                fullSchedule['days_of_week'] ?? [],
+                              );
 
-                            if (days.isEmpty) {
-                              nextDate = nextDate.add(const Duration(days: 7));
-                            } else {
-                              final currentDay = nextDate.weekday % 7;
+                              if (days.isEmpty) {
+                                next = next.add(const Duration(days: 7));
+                              } else {
+                                final currentDay = next.weekday % 7;
 
-                              int? found;
+                                int? found;
 
-                              for (final d in days) {
-                                if (d > currentDay) {
-                                  found = d;
-                                  break;
+                                for (final d in days) {
+                                  if (d > currentDay) {
+                                    found = d;
+                                    break;
+                                  }
                                 }
+
+                                found ??= days.first + 7;
+
+                                next = next.add(
+                                  Duration(days: found - currentDay),
+                                );
                               }
 
-                              found ??= days.first + 7;
+                              break;
 
-                              nextDate = nextDate.add(
-                                Duration(days: found - currentDay),
+                            case 'monthly':
+                              next = DateTime(
+                                next.year,
+                                next.month + 1,
+                                next.day,
+                                next.hour,
+                                next.minute,
                               );
-                            }
-
-                            break;
-
-                          case 'monthly':
-                            nextDate = DateTime(
-                              nextDate.year,
-                              nextDate.month + 1,
-                              nextDate.day,
-                              nextDate.hour,
-                              nextDate.minute,
-                            );
-                            break;
-                        }
+                              break;
+                          }
+                        } while (next.isBefore(nowUtc));
+                        nextDate = next;
                       }
-                      print("away15");
 
                       await Supabase.instance.client
                           .from('checkin_schedules')
@@ -3488,7 +3603,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                                     'reminder_sent': false,
                                     'reminder_sent_at': null,
                                   }
-                                : isWithin5MinEarly
+                                : isDue
                                 ? {
                                     'is_completed': true,
                                     'completed_at': DateTime.now()
@@ -3503,23 +3618,17 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                           )
                           .eq('id', widget.scheduleId);
                       if (!mounted) return;
-                      print("away15");
 
-                      // ScaffoldMessenger.of(context).showSnackBar(
-                      //   SnackBar(
-                      //     content: Text(
-                      //       !isWithin5MinEarly
-                      //           ? "Manual check-in completed"
-                      //           : "Scheduled check-in completed",
-                      //     ),
-                      //   ),
-                      // );
-                      final safety = ref.invalidate(safetyRepositoryProvider);
+                      setState(() {
+                        isLoad = false;
+                      });
+                      // Full-screen confirmation, same as the other dashboards.
+                      showCheckInSuccess(context);
+                      ref.invalidate(safetyRepositoryProvider);
 
                       final profile = await ref.read(
                         currentUserProfileProvider.future,
                       );
-                      print("away17");
 
                       if (profile == null) throw Exception('No profile');
                       final response = await Supabase.instance.client
@@ -3539,7 +3648,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                           .from('family_members')
                           .select('user_id, role')
                           .eq('family_id', profile.familyId);
-                      print("away18");
                       setState(() {
                         isLoad = false;
                       });
@@ -3561,12 +3669,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                               "action": "check_in",
                             },
                           );
-                          print("push-router123");
-
-                          setState(() {
-                            isLoad = false;
-                          });
-                          print("away19");
                         } catch (e) {
                           print("Push failed: $e");
                         }

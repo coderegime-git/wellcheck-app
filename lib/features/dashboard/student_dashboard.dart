@@ -12,10 +12,12 @@ import 'package:well_check_v3/core/data/tools_repository.dart';
 import 'package:well_check_v3/features/profile/profile_settings_view.dart';
 import 'package:well_check_v3/features/messaging/family_chat_screen.dart';
 import 'package:well_check_v3/features/dashboard/widgets/command_center_sheet.dart';
+import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 import 'package:well_check_v3/features/dashboard/widgets/pending_actions_card.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../../core/data/medication_provider.dart';
+import '../../core/data/resilient_stream.dart';
 import '../../core/notifications/push_notification_service.dart';
 import '../../main.dart';
 import '../../services/dose_live_activity_service.dart';
@@ -43,8 +45,22 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   bool isLoad = true;
   bool emergencyLoad = false;
   bool isCheckIn = false;
-  String? _loggingMedicationId;
+  // Per-medication in-flight tracking: logging one dose must not block the
+  // other medications while its notification/push work finishes.
+  final Set<String> _loggingMedicationIds = <String>{};
+  bool _isLoggingMed(String medId) => _loggingMedicationIds.contains(medId);
   late Stream<List<Map<String, dynamic>>> _missedStream;
+  String? _schedulesKey;
+  Stream<List<Map<String, dynamic>>>? _schedulesStream;
+
+  // The server only flags a check-in as missed ~1 minute after it is due.
+  // _localDue remembers the occurrence whose countdown already ran out so the
+  // missed card can be shown immediately; _acknowledgedDue keeps that same
+  // occurrence from re-opening the card after the user tapped I'M OKAY.
+  DateTime? _localDue;
+  DateTime? _acknowledgedDue;
+  Timer? _dueTimer;
+  DateTime? _dueTimerTarget;
   Map<String, dynamic>? missedCheckIn;
   bool imOkayLoad = false;
   final notesController = TextEditingController();
@@ -53,6 +69,51 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   //late final Life360LocationService locationService;
   String? _zonesKey;
   Stream<List<Map<String, dynamic>>>? _zonesStream;
+
+  // Avatar cache-buster is stamped once per avatar URL instead of on every
+  // build, otherwise any rebuild (e.g. after logging a dose) changes the URL,
+  // forces a fresh download and the header photo flashes.
+  String? _avatarSourceUrl;
+  String? _avatarDisplayUrl;
+
+  String? _stampedAvatar(String? url) {
+    if (url == null || url.isEmpty) return null;
+    if (url != _avatarSourceUrl) {
+      _avatarSourceUrl = url;
+      _avatarDisplayUrl = '$url?t=${DateTime.now().millisecondsSinceEpoch}';
+    }
+    return _avatarDisplayUrl;
+  }
+
+  /// Fires once when the next check-in countdown reaches 00:00 so the missed
+  /// state appears right away instead of waiting for the server status change.
+  void _armDueTimer(DateTime nextCheckin) {
+    if (_localDue == nextCheckin ||
+        _acknowledgedDue == nextCheckin ||
+        _dueTimerTarget == nextCheckin) {
+      return;
+    }
+    _dueTimer?.cancel();
+    _dueTimerTarget = nextCheckin;
+    final remaining = nextCheckin.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      // A setState during build is not allowed; wait for the frame to finish.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _markDue(nextCheckin);
+      });
+      return;
+    }
+    _dueTimer = Timer(remaining, () => _markDue(nextCheckin));
+  }
+
+  void _markDue(DateTime nextCheckin) {
+    if (!mounted || _acknowledgedDue == nextCheckin) return;
+    setState(() {
+      _localDue = nextCheckin;
+      _dueTimer = null;
+      _dueTimerTarget = null;
+    });
+  }
 
   Stream<List<Map<String, dynamic>>> _getZonesStream(
     String familyId,
@@ -83,6 +144,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   void dispose() {
     // locationService.dispose();
     _sosTimer?.cancel();
+    _dueTimer?.cancel();
     super.dispose();
   }
 
@@ -226,8 +288,11 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       });
       final profile = await ref.read(currentUserProfileProvider.future);
 
-      if (missedCheckIn == null) return;
       if (profile == null) return;
+      // The missed card can open before the server writes the missed row, so
+      // fall back to the profile when no row exists yet.
+      final familyId =
+          missedCheckIn?['family_id'] as String? ?? profile.familyId;
       double lat = 0.0;
       double lng = 0.0;
       bool gpsSuccess = false;
@@ -307,7 +372,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
         }
       }
       await logWellEvent(Supabase.instance.client, {
-        'family_id': missedCheckIn!['family_id'],
+        'family_id': familyId,
         'user_id': profile.userId,
         'user_name': profile.fullName,
         'event_type': 'missed_checkin_acknowledged',
@@ -335,14 +400,14 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       if (!mounted) return;
 
       setState(() {
+        _acknowledgedDue = _localDue;
+        _localDue = null;
         missedCheckIn = null;
         notesController.clear();
         imOkayLoad = false;
       });
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Check-in acknowledged successfully')),
-      );
+      showCheckInSuccess(context);
     } catch (e) {
       debugPrint('Acknowledge missed check-in error: $e');
 
@@ -819,13 +884,17 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   ) async {
     final supabase = Supabase.instance.client;
 
+    final loggedLabel = DateFormat('d MMM yyyy, h:mm a').format(now.toLocal());
+    final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+
     await logWellEvent(supabase, {
       'family_id': profile.familyId,
       'user_id': profile.userId,
+      'user_name': profile.fullName,
       'event_type': 'medication_logged',
-      'title': 'Medication Taken',
+      'title': 'Dose Logged',
       'description':
-          '${profile.fullName ?? 'Someone'} logged ${med.medicationName} (${med.dosage})',
+          '${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix (as needed) · Logged: $loggedLabel',
       'battery_level': batteryLevel,
     });
 
@@ -854,9 +923,9 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
           'push-router',
           body: {
             "target_user_id": targetUserId,
-            "title": "Medications",
+            "title": "Dose Logged",
             "body":
-                "${profile.fullName ?? 'Someone'}: ${med.medicationName} dose logged",
+                "${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix (as needed)\nLogged: $loggedLabel",
             "action": "log_dose",
           },
         );
@@ -1129,10 +1198,10 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
     DateTime? doseScheduledAt,
     List<DoseLog>? knownLogs,
   }) async {
-    if (_loggingMedicationId != null) return;
+    if (_loggingMedicationIds.contains(med.id)) return;
 
     setState(() {
-      _loggingMedicationId = med.id;
+      _loggingMedicationIds.add(med.id);
     });
 
     try {
@@ -1178,13 +1247,22 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
         return;
       }
 
+      final doseLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(outcome.scheduledAt.toLocal());
+      final loggedLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(DateTime.now());
+      final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
+        'user_name': profile.fullName,
         'event_type': 'medication_logged',
-        'title': 'Medication Taken',
+        'title': 'Dose Logged',
         'description':
-            '${profile.fullName ?? 'Someone'} logged ${med.medicationName} (${med.dosage})',
+            '${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix · Dose: $doseLabel · Logged: $loggedLabel',
         'battery_level': batteryLevel,
       });
 
@@ -1224,9 +1302,9 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
             'push-router',
             body: {
               "target_user_id": targetUserId,
-              "title": "Medications",
+              "title": "Dose Logged",
               "body":
-                  "${profile.fullName ?? 'Someone'}: ${med.medicationName} dose logged",
+                  "${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix\nDose: $doseLabel\nLogged: $loggedLabel",
               "action": "log_dose",
             },
           );
@@ -1246,11 +1324,8 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _loggingMedicationId = null;
-        });
-      }
+      _loggingMedicationIds.remove(med.id);
+      if (mounted) setState(() {});
     }
   }
 
@@ -1260,23 +1335,48 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       'Emergency escalation - repeated no-check-in alert',
     };
 
-    return Supabase.instance.client
-        .from('check_ins')
-        .stream(primaryKey: ['id'])
-        .eq('user_id', userId) // filter on the server
-        .order('created_at', ascending: false) // newest first
-        .limit(10)
-        .map((rows) {
-          if (rows.isEmpty) return <Map<String, dynamic>>[];
+    // rows are already newest first; if the latest row is a real check-in the
+    // missed state is resolved.
+    List<Map<String, dynamic>> latestMissed(List<Map<String, dynamic>> rows) {
+      if (rows.isEmpty) return <Map<String, dynamic>>[];
+      return missedStatuses.contains(rows.first['status_message'])
+          ? [rows.first]
+          : <Map<String, dynamic>>[];
+    }
 
-          // rows are already newest first
-          final latest = rows.first;
+    return resilientRealtimeStream<List<Map<String, dynamic>>>(
+      debugLabel: 'check_ins',
+      realtime: () => Supabase.instance.client
+          .from('check_ins')
+          .stream(primaryKey: ['id'])
+          .eq('user_id', userId) // filter on the server
+          .order('created_at', ascending: false) // newest first
+          .limit(10)
+          .map(latestMissed),
+      fetch: () async {
+        final rows = await Supabase.instance.client
+            .from('check_ins')
+            .select()
+            .eq('user_id', userId)
+            .order('created_at', ascending: false)
+            .limit(10);
+        return latestMissed(List<Map<String, dynamic>>.from(rows));
+      },
+    );
+  }
 
-          // If the latest row is a real check-in, the missed state is resolved
-          return missedStatuses.contains(latest['status_message'])
-              ? [latest]
-              : <Map<String, dynamic>>[];
-        });
+  /// Keeps a single subscription to the check-in schedules per user. Creating
+  /// the stream inside build() re-subscribed to realtime on every rebuild,
+  /// which repeatedly timed out and left the countdown card without data.
+  Stream<List<Map<String, dynamic>>> _checkinSchedulesStream(
+    SafetyRepository safetyRepo,
+    String userId,
+  ) {
+    if (_schedulesKey != userId || _schedulesStream == null) {
+      _schedulesKey = userId;
+      _schedulesStream = safetyRepo.streamMyCheckinSchedules(userId);
+    }
+    return _schedulesStream!;
   }
 
   Future<void> _resolveDueSchedules(String userId) async {
@@ -1396,6 +1496,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
 
               final toolsRepo = ref.watch(toolsRepositoryProvider);
               final safetyRepo = ref.watch(safetyRepositoryProvider);
+              final avatarUrl = _stampedAvatar(profile.avatarUrl);
               return Column(
                 children: [
                   Container(
@@ -1432,12 +1533,13 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                               color: Colors.grey.shade300,
                               border: Border.all(color: Colors.white, width: 2),
                             ),
-                            child: profile.avatarUrl != null
+                            child: avatarUrl != null
                                 ? ClipRRect(
                                     borderRadius: BorderRadius.circular(26),
                                     child: Image.network(
-                                      '${profile.avatarUrl}?t=${DateTime.now().millisecondsSinceEpoch}',
+                                      avatarUrl,
                                       fit: BoxFit.cover,
+                                      gaplessPlayback: true,
                                     ),
                                   )
                                 : const Icon(Icons.person, color: Colors.grey),
@@ -1529,15 +1631,20 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                   stream: _missedStream,
                                   builder: (context, snapshot) {
                                     final missed = snapshot.data ?? [];
+                                    final locallyDue = _localDue != null;
 
-                                    if (missed.isEmpty) {
+                                    if (missed.isEmpty && !locallyDue) {
                                       missedCheckIn = null;
                                       return const SizedBox();
                                     }
 
-                                    missedCheckIn = missed.first;
-
-                                    final latestMissed = missed.first;
+                                    // The card can be shown before the server
+                                    // writes the missed row; only the server
+                                    // row carries the family id, which
+                                    // _imOkayPressed falls back to the profile.
+                                    missedCheckIn = missed.isEmpty
+                                        ? null
+                                        : missed.first;
 
                                     return Container(
                                       margin: const EdgeInsets.only(
@@ -1549,41 +1656,48 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                       padding: const EdgeInsets.all(16),
                                       decoration: BoxDecoration(
                                         color: Colors.white,
-                                        borderRadius: BorderRadius.circular(12),
-                                        //  border: Border.all(color: Colors.orange),
+                                        borderRadius: BorderRadius.circular(24),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black.withValues(
+                                              alpha: 0.05,
+                                            ),
+                                            blurRadius: 12,
+                                            offset: const Offset(0, 4),
+                                          ),
+                                        ],
                                       ),
                                       child: Column(
                                         crossAxisAlignment:
                                             CrossAxisAlignment.center,
                                         children: [
                                           Container(
-                                            padding: const EdgeInsets.all(16),
-
-                                            decoration: BoxDecoration(
+                                            padding: const EdgeInsets.all(20),
+                                            decoration: const BoxDecoration(
                                               shape: BoxShape.circle,
-                                              color: ShieldColors.tealWash,
+                                              color: ShieldColors.softMint,
                                             ),
-                                            child: Icon(
+                                            child: const Icon(
                                               Icons
-                                                  .notifications_active_outlined,
+                                                  .notification_important_outlined,
                                               color: ShieldColors.activeTeal,
-                                              size: 32,
+                                              size: 46,
                                             ),
                                           ),
-                                          const SizedBox(height: 12),
+                                          const SizedBox(height: 18),
 
-                                          Text(
-                                            "You missed your\n scheduled check-in",
+                                          const Text(
+                                            'You missed your\nscheduled check-in',
                                             textAlign: TextAlign.center,
                                             style: TextStyle(
-                                              fontSize: 20,
-
-                                              fontWeight: FontWeight.bold,
+                                              fontSize: 30,
+                                              height: 1.2,
+                                              fontWeight: FontWeight.w800,
                                               color: ShieldColors.activeTeal,
                                             ),
                                           ),
 
-                                          const SizedBox(height: 18),
+                                          const SizedBox(height: 20),
 
                                           Column(
                                             children: [
@@ -1600,14 +1714,18 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                 },
                                                 child: Container(
                                                   width: double.infinity,
-                                                  padding: EdgeInsets.all(14),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        vertical: 20,
+                                                        horizontal: 16,
+                                                      ),
                                                   decoration: BoxDecoration(
                                                     color:
                                                         ShieldColors.activeTeal,
 
                                                     borderRadius:
                                                         BorderRadius.circular(
-                                                          12,
+                                                          16,
                                                         ),
                                                   ),
                                                   child: imOkayLoad
@@ -1626,17 +1744,21 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                             Icon(
                                                               Icons
                                                                   .check_circle_outline,
+                                                              size: 30,
                                                               color:
                                                                   Colors.white,
                                                             ),
-                                                            SizedBox(width: 10),
+                                                            SizedBox(width: 12),
                                                             SizedBox(
                                                               child: const Text(
                                                                 "I'M OKAY",
                                                                 style: TextStyle(
+                                                                  fontSize: 26,
+                                                                  letterSpacing:
+                                                                      0.8,
                                                                   fontWeight:
                                                                       FontWeight
-                                                                          .bold,
+                                                                          .w800,
                                                                   color: Colors
                                                                       .white,
                                                                 ),
@@ -1655,31 +1777,38 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                 child: Container(
                                                   width: double.infinity,
                                                   decoration: BoxDecoration(
-                                                    color: Colors.red,
+                                                    color:
+                                                        ShieldColors.urgentRed,
 
                                                     borderRadius:
                                                         BorderRadius.circular(
-                                                          12,
+                                                          16,
                                                         ),
                                                   ),
-                                                  padding: EdgeInsets.all(14),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        vertical: 20,
+                                                        horizontal: 16,
+                                                      ),
                                                   child: Row(
                                                     mainAxisAlignment:
                                                         MainAxisAlignment
                                                             .center,
                                                     children: [
                                                       Icon(
-                                                        Icons
-                                                            .sports_soccer_sharp,
+                                                        Icons.support,
+                                                        size: 32,
                                                         color: Colors.white,
                                                       ),
-                                                      SizedBox(width: 10),
+                                                      SizedBox(width: 12),
                                                       SizedBox(
                                                         child: const Text(
                                                           "I NEED HELP",
                                                           style: TextStyle(
+                                                            fontSize: 26,
+                                                            letterSpacing: 0.8,
                                                             fontWeight:
-                                                                FontWeight.bold,
+                                                                FontWeight.w800,
                                                             color: Colors.white,
                                                           ),
                                                         ),
@@ -1699,7 +1828,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                   fillColor:
                                                       ShieldColors.tealWash,
                                                   hintText:
-                                                      "Add a note (Optional)",
+                                                      "Add a note (optional)",
 
                                                   prefixIcon: Icon(
                                                     Icons.edit,
@@ -2069,8 +2198,9 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                                   height: 34,
                                                                   child: ElevatedButton(
                                                                     onPressed:
-                                                                        _loggingMedicationId ==
-                                                                            med.id
+                                                                        _isLoggingMed(
+                                                                          med.id,
+                                                                        )
                                                                         ? null
                                                                         : () => _logDose(
                                                                             med,
@@ -2101,8 +2231,9 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                                                     ),
 
                                                                     child:
-                                                                        _loggingMedicationId ==
-                                                                            med.id
+                                                                        _isLoggingMed(
+                                                                          med.id,
+                                                                        )
                                                                         ? const SizedBox(
                                                                             width:
                                                                                 14,
@@ -2159,7 +2290,8 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                 ),
                                 //  const SizedBox(height: 24),
                                 StreamBuilder<List<Map<String, dynamic>>>(
-                                  stream: safetyRepo.streamMyCheckinSchedules(
+                                  stream: _checkinSchedulesStream(
+                                    safetyRepo,
                                     profile.userId,
                                   ),
                                   builder: (context, snapshot) {
@@ -2172,10 +2304,6 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                     DateTime? nextCheckin;
                                     Map<String, dynamic>? selectedSchedule;
                                     for (final s in schedules) {
-                                      print(s);
-                                      print('checkin_time');
-                                      final time = s['checkin_time'];
-
                                       final next = _getNextCheckinTime(s);
 
                                       if (next == null) continue;
@@ -2188,6 +2316,17 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
 
                                     if (nextCheckin == null ||
                                         selectedSchedule == null) {
+                                      return const SizedBox.shrink();
+                                    }
+
+                                    // Arm the local "missed now" transition so
+                                    // the missed card opens the second the
+                                    // countdown ends.
+                                    _armDueTimer(nextCheckin);
+                                    if (_localDue == nextCheckin ||
+                                        _acknowledgedDue == nextCheckin) {
+                                      // The missed card has taken over this
+                                      // occurrence.
                                       return const SizedBox.shrink();
                                     }
 
@@ -2447,24 +2586,25 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                               profile.userId,
                                             );
                                             setState(() {
+                                              _acknowledgedDue = _localDue;
+                                              _localDue = null;
                                               isCheckIn = false;
                                             });
                                             if (context.mounted) {
-                                              ScaffoldMessenger.of(
-                                                context,
-                                              ).showSnackBar(
-                                                SnackBar(
-                                                  content: Text(
-                                                    gpsSuccess
-                                                        ? 'Checked in successfully!'
-                                                        : 'Checked in (GPS unavailable)',
+                                              showCheckInSuccess(context);
+                                              if (!gpsSuccess) {
+                                                ScaffoldMessenger.of(
+                                                  context,
+                                                ).showSnackBar(
+                                                  const SnackBar(
+                                                    content: Text(
+                                                      'Checked in (GPS unavailable)',
+                                                    ),
+                                                    backgroundColor:
+                                                        Colors.orange,
                                                   ),
-                                                  backgroundColor: gpsSuccess
-                                                      ? ShieldColors
-                                                            .safeZoneGreen
-                                                      : Colors.orange,
-                                                ),
-                                              );
+                                                );
+                                              }
                                             }
                                           },
                                           icon: const Icon(
@@ -2710,11 +2850,16 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
 }
 
 DateTime? _getNextCheckinTime(Map<String, dynamic> schedule) {
+  // An occurrence stays visible after it is due so the countdown can sit at
+  // 00:00 and the "I'm OK / I need help" screen can open. Anything older than
+  // a day is stale (the cron should have advanced it) and is skipped.
+  final staleCutoff = DateTime.now().subtract(const Duration(hours: 24));
+
   // use next generated occurrence if available
   if (schedule['scheduled_at'] != null) {
     final next = DateTime.parse(schedule['scheduled_at']).toLocal();
 
-    if (next.isBefore(DateTime.now())) {
+    if (next.isBefore(staleCutoff)) {
       return null;
     }
 
@@ -2738,7 +2883,7 @@ DateTime? _getNextCheckinTime(Map<String, dynamic> schedule) {
     minute,
   );
 
-  if (checkin.isBefore(DateTime.now())) {
+  if (checkin.isBefore(staleCutoff)) {
     return null;
   }
 
@@ -2832,7 +2977,6 @@ class _NextCheckinCard extends ConsumerStatefulWidget {
 }
 
 class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
-  bool _showCheckinPopup = false;
   bool isLoad = false;
   bool _sosCountdownActive = false;
   int _sosCountdown = 5;
@@ -3044,318 +3188,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
     });
   }
 
-  void _checkScheduleTime(DateTime nextCheckin) {
-    final now = DateTime.now();
-
-    if (now.isAfter(nextCheckin) && !_showCheckinPopup) {
-      _showCheckinPopup = true;
-
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        // if (mounted) {
-        //   var value = await _showCheckinDialog();
-        //   print(value);
-        //   print("valuevalue");
-        //
-        //   if (value == true) {
-        //     if (isLoad) return;
-        //     if (widget.profile == null) return;
-        //     setState(() {
-        //       isLoad = true;
-        //     });
-        //     int level =
-        //         100; // Safe default for simulators and aggressive background iOS policies
-        //     try {
-        //       final battery = Battery();
-        //       level = await battery.batteryLevel;
-        //     } catch (e) {
-        //       debugPrint(
-        //         'Battery info not available over isolate, using default: $e',
-        //       );
-        //     }
-        //
-        //     final defaultMsg = "Checked in from Current Location.";
-        //
-        //     bool gpsSuccess = false;
-        //     double lat = 0.0;
-        //     double lng = 0.0;
-        //
-        //     try {
-        //       bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-        //       if (serviceEnabled) {
-        //         LocationPermission permission =
-        //             await Geolocator.checkPermission();
-        //         if (permission == LocationPermission.denied) {
-        //           permission = await Geolocator.requestPermission();
-        //         }
-        //         if (permission == LocationPermission.deniedForever) {
-        //           setState(() {
-        //             isLoad = false;
-        //           });
-        //           throw Exception(
-        //             'Location permissions are permanently denied, we cannot request permissions. Please enable in Settings.',
-        //           );
-        //         }
-        //
-        //         if (permission == LocationPermission.whileInUse ||
-        //             permission == LocationPermission.always) {
-        //           // First attempt: High accuracy, short timeout
-        //           try {
-        //             final position = await Geolocator.getCurrentPosition(
-        //               locationSettings: const LocationSettings(
-        //                 accuracy: LocationAccuracy.high,
-        //               ),
-        //               timeLimit: const Duration(seconds: 5),
-        //             );
-        //             lat = position.latitude;
-        //             lng = position.longitude;
-        //             gpsSuccess = true;
-        //           } catch (_) {
-        //             setState(() {
-        //               isLoad = false;
-        //             });
-        //             // Fallback 1: Low accuracy (Cell tower/Wi-Fi), very fast
-        //             try {
-        //               final position = await Geolocator.getCurrentPosition(
-        //                 locationSettings: const LocationSettings(
-        //                   accuracy: LocationAccuracy.low,
-        //                 ),
-        //                 timeLimit: const Duration(seconds: 4),
-        //               );
-        //               lat = position.latitude;
-        //               lng = position.longitude;
-        //               gpsSuccess = true;
-        //             } catch (_) {
-        //               setState(() {
-        //                 isLoad = false;
-        //               });
-        //               // Fallback 2: Last known position
-        //               final lastPos = await Geolocator.getLastKnownPosition();
-        //               if (lastPos != null) {
-        //                 lat = lastPos.latitude;
-        //                 lng = lastPos.longitude;
-        //                 gpsSuccess = true;
-        //               }
-        //             }
-        //           }
-        //         }
-        //       } else {
-        //         setState(() {
-        //           isLoad = false;
-        //         });
-        //         await Geolocator.openLocationSettings();
-        //         throw Exception(
-        //           'GPS Location Services are disabled on this device.',
-        //         );
-        //       }
-        //     } catch (e) {
-        //       setState(() {
-        //         isLoad = false;
-        //       });
-        //       if (e is Exception &&
-        //               e.toString().contains('permanently denied') ||
-        //           e.toString().contains('disabled')) {
-        //         rethrow;
-        //       }
-        //     }
-        //
-        //     await Supabase.instance.client.from('check_ins').insert({
-        //       'family_id': widget.profile.familyId,
-        //       'user_id': widget.profile.userId,
-        //       'latitude': lat,
-        //       'longitude': lng,
-        //       'status_message': "Scheduled check-in completed",
-        //     });
-        //
-        //     // Also register this as a well_event to ensure it shows up securely on the stream!
-        //     await logWellEvent(Supabase.instance.client,{
-        //       'family_id': widget.profile.familyId,
-        //       'user_id': widget.profile.userId,
-        //       'user_name': widget.profile.fullName,
-        //       'event_type': 'check_in',
-        //       'title': 'Manual Check-in',
-        //       'description': 'Scheduled check-in completed',
-        //       'latitude': lat,
-        //       'longitude': lng,
-        //       'battery_level': level,
-        //     });
-        //     final schedule = await Supabase.instance.client
-        //         .from('checkin_schedules')
-        //         .select('recurrence')
-        //         .eq('id', widget.scheduleId)
-        //         .single();
-        //     final recurrence = schedule['recurrence'];
-        //
-        //     final isRecurring =
-        //         recurrence == 'daily' ||
-        //         recurrence == 'every_other_day' ||
-        //         recurrence == 'weekly' ||
-        //         recurrence == 'monthly';
-        //
-        //     DateTime? nextDate;
-        //
-        //     if (isRecurring) {
-        //       final fullSchedule = await Supabase.instance.client
-        //           .from('checkin_schedules')
-        //           .select()
-        //           .eq('id', widget.scheduleId)
-        //           .single();
-        //
-        //       nextDate = DateTime.parse(fullSchedule['scheduled_at']);
-        //
-        //       switch (recurrence) {
-        //         case 'daily':
-        //           nextDate = nextDate.add(const Duration(days: 1));
-        //           break;
-        //
-        //         case 'every_other_day':
-        //           nextDate = nextDate.add(const Duration(days: 2));
-        //           break;
-        //
-        //         case 'weekly':
-        //           final days = List<int>.from(
-        //             fullSchedule['days_of_week'] ?? [],
-        //           );
-        //
-        //           if (days.isEmpty) {
-        //             nextDate = nextDate.add(const Duration(days: 7));
-        //           } else {
-        //             final currentDay = nextDate.weekday % 7;
-        //
-        //             int? found;
-        //
-        //             for (final d in days) {
-        //               if (d > currentDay) {
-        //                 found = d;
-        //                 break;
-        //               }
-        //             }
-        //
-        //             found ??= days.first + 7;
-        //
-        //             nextDate = nextDate.add(Duration(days: found - currentDay));
-        //           }
-        //
-        //           break;
-        //
-        //         case 'monthly':
-        //           nextDate = DateTime(
-        //             nextDate.year,
-        //             nextDate.month + 1,
-        //             nextDate.day,
-        //             nextDate.hour,
-        //             nextDate.minute,
-        //           );
-        //           break;
-        //       }
-        //     }
-        //
-        //     await Supabase.instance.client
-        //         .from('checkin_schedules')
-        //         .update({
-        //           if (!isRecurring) 'is_completed': true,
-        //
-        //           'completed_at': DateTime.now().toIso8601String(),
-        //
-        //           if (!isRecurring) 'status': 'completed',
-        //
-        //           if (isRecurring) ...{
-        //             'status': 'pending',
-        //             'scheduled_at': nextDate?.toIso8601String(),
-        //             'reminder_sent': false,
-        //             'reminder_sent_at': null,
-        //           },
-        //         })
-        //         .eq('id', widget.scheduleId);
-        //     if (!mounted) return;
-        //
-        //     ScaffoldMessenger.of(context).showSnackBar(
-        //       SnackBar(content: Text("Scheduled check-in completed")),
-        //     );
-        //     final safety = ref.invalidate(safetyRepositoryProvider);
-        //
-        //     final profile = await ref.read(currentUserProfileProvider.future);
-        //     if (profile == null) throw Exception('No profile');
-        //     final responseData =
-        //         await Supabase.instance.client.from('live_locations').upsert({
-        //           'user_id': profile.userId,
-        //           'family_id': profile.familyId,
-        //           'user_name': profile.fullName,
-        //           'latitude': lat,
-        //           'longitude': lng,
-        //           'role': profile.role,
-        //
-        //           'battery_level': level,
-        //           'updated_at': DateTime.now().toIso8601String(),
-        //         }, onConflict: 'user_id').select();
-        //     final members = await Supabase.instance.client
-        //         .from('family_members')
-        //         .select('user_id, role')
-        //         .eq('family_id', profile.familyId);
-        //
-        //     for (final m in members) {
-        //       final targetUserId = m['user_id'];
-        //
-        //       if (targetUserId == profile.userId ||
-        //           (m['role'] != "leader" && m['role'] != "monitor")) {
-        //         continue;
-        //       }
-        //       try {
-        //         await Supabase.instance.client.functions.invoke(
-        //           'push-router',
-        //           body: {
-        //             "target_user_id": targetUserId,
-        //             "title": "Check-In",
-        //             "body":
-        //                 "${profile.fullName ?? 'Someone'}: Checked in just now",
-        //             "action": "check_in",
-        //           },
-        //         );
-        //         setState(() {
-        //           isLoad = false;
-        //         });
-        //       } catch (e) {
-        //         print("Push failed: $e");
-        //       }
-        //     }
-        //   } else if (value == false) {
-        //     _startSosCountdown();
-        //   }
-        // }
-      });
-    }
-  }
-
-  Future<bool?> _showCheckinDialog() async {
-    final result = await showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) {
-        return AlertDialog(
-          title: const Text("Time To Check In"),
-          content: const Text("Please confirm your status"),
-          actions: [
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
-              onPressed: () {
-                Navigator.of(context).pop(true);
-              },
-              child: const Text("I'M OK"),
-            ),
-
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-              onPressed: () {
-                Navigator.of(context).pop(false);
-              },
-              child: const Text("I NEED HELP"),
-            ),
-          ],
-        );
-      },
-    );
-    return result;
-  }
-
   Future<void> _resolveDueSchedules(String userId) async {
     final nowUtc = DateTime.now().toUtc();
 
@@ -3455,8 +3287,6 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
         final mins = diff.inMinutes.remainder(60).toString().padLeft(2, '0');
 
         final secs = diff.inSeconds.remainder(60).toString().padLeft(2, '0');
-
-        _checkScheduleTime(widget.nextCheckin);
 
         return Container(
           width: double.infinity,
@@ -3561,320 +3391,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                       borderRadius: BorderRadius.circular(14),
                     ),
                   ),
-                  onPressed: () async {
-                    if (isLoad) return;
-                    if (widget.profile == null) return;
-                    setState(() {
-                      isLoad = true;
-                    });
-                    int level =
-                        100; // Safe default for simulators and aggressive background iOS policies
-                    try {
-                      final battery = Battery();
-                      level = await battery.batteryLevel;
-                    } catch (e) {
-                      debugPrint(
-                        'Battery info not available over isolate, using default: $e',
-                      );
-                    }
-
-                    final defaultMsg = "Checked in from Current Location.";
-
-                    bool gpsSuccess = false;
-                    double lat = 0.0;
-                    double lng = 0.0;
-
-                    try {
-                      bool serviceEnabled =
-                          await Geolocator.isLocationServiceEnabled();
-                      if (serviceEnabled) {
-                        LocationPermission permission =
-                            await Geolocator.checkPermission();
-                        if (permission == LocationPermission.denied) {
-                          permission = await Geolocator.requestPermission();
-                        }
-                        if (permission == LocationPermission.deniedForever) {
-                          setState(() {
-                            isLoad = false;
-                          });
-                          throw Exception(
-                            'Location permissions are permanently denied, we cannot request permissions. Please enable in Settings.',
-                          );
-                        }
-
-                        if (permission == LocationPermission.whileInUse ||
-                            permission == LocationPermission.always) {
-                          // First attempt: High accuracy, short timeout
-                          try {
-                            final position =
-                                await Geolocator.getCurrentPosition(
-                                  locationSettings: const LocationSettings(
-                                    accuracy: LocationAccuracy.high,
-                                  ),
-                                  timeLimit: const Duration(seconds: 5),
-                                );
-                            lat = position.latitude;
-                            lng = position.longitude;
-                            gpsSuccess = true;
-                          } catch (_) {
-                            setState(() {
-                              isLoad = false;
-                            });
-                            // Fallback 1: Low accuracy (Cell tower/Wi-Fi), very fast
-                            try {
-                              final position =
-                                  await Geolocator.getCurrentPosition(
-                                    locationSettings: const LocationSettings(
-                                      accuracy: LocationAccuracy.low,
-                                    ),
-                                    timeLimit: const Duration(seconds: 4),
-                                  );
-                              lat = position.latitude;
-                              lng = position.longitude;
-                              gpsSuccess = true;
-                            } catch (_) {
-                              setState(() {
-                                isLoad = false;
-                              });
-                              // Fallback 2: Last known position
-                              final lastPos =
-                                  await Geolocator.getLastKnownPosition();
-                              if (lastPos != null) {
-                                lat = lastPos.latitude;
-                                lng = lastPos.longitude;
-                                gpsSuccess = true;
-                              }
-                            }
-                          }
-                        }
-                      } else {
-                        setState(() {
-                          isLoad = false;
-                        });
-                        await Geolocator.openLocationSettings();
-                        throw Exception(
-                          'GPS Location Services are disabled on this device.',
-                        );
-                      }
-                    } catch (e) {
-                      setState(() {
-                        isLoad = false;
-                      });
-                      if (e is Exception &&
-                              e.toString().contains('permanently denied') ||
-                          e.toString().contains('disabled')) {
-                        rethrow;
-                      }
-                    }
-                    final fullSchedule = await Supabase.instance.client
-                        .from('checkin_schedules')
-                        .select()
-                        .eq('id', widget.scheduleId)
-                        .single();
-
-                    final recurrence = fullSchedule['recurrence'] as String?;
-                    final scheduledAtUtc = DateTime.parse(
-                      fullSchedule['scheduled_at'],
-                    ).toUtc();
-                    final nowUtc = DateTime.now().toUtc();
-
-                    print("🕐 nowUtc: $nowUtc");
-                    print("🕐 scheduledAtUtc: $scheduledAtUtc");
-                    print(
-                      "🕐 diff: ${scheduledAtUtc.difference(nowUtc).inMinutes} mins away",
-                    );
-                    _resolveDueSchedules(widget.profile.userId);
-                    // ── Within 5 min early window? ───────────────────────────────────
-                    final isWithin5MinEarly =
-                        nowUtc.isAfter(
-                          scheduledAtUtc.subtract(const Duration(minutes: 5)),
-                        ) &&
-                        nowUtc.isBefore(
-                          scheduledAtUtc.add(const Duration(minutes: 1)),
-                        );
-
-                    final isRecurring =
-                        isWithin5MinEarly &&
-                        (recurrence == 'daily' ||
-                            recurrence == 'every_other_day' ||
-                            recurrence == 'weekly' ||
-                            recurrence == 'monthly');
-
-                    // ── Insert check_in ──────────────────────────────────────────────
-                    await Supabase.instance.client.from('check_ins').insert({
-                      'family_id': widget.profile.familyId,
-                      'user_id': widget.profile.userId,
-                      'latitude': lat,
-                      'longitude': lng,
-                      'status_message': isWithin5MinEarly
-                          ? "Scheduled check-in completed"
-                          : "Manual check-in",
-                    });
-
-                    // ── Insert well_event ────────────────────────────────────────────
-                    await logWellEvent(Supabase.instance.client, {
-                      'family_id': widget.profile.familyId,
-                      'user_id': widget.profile.userId,
-                      'user_name': widget.profile.fullName,
-                      'event_type': 'check_in',
-                      'title': isWithin5MinEarly
-                          ? 'Scheduled Check-in'
-                          : 'Manual Check-in',
-                      'description': isWithin5MinEarly
-                          ? 'Scheduled check-in completed'
-                          : 'Manual check-in outside schedule window',
-                      'latitude': lat,
-                      'longitude': lng,
-                      'battery_level': level,
-                    });
-
-                    // ── Compute next date if recurring ───────────────────────────────
-                    // ❌ DELETE the old `final schedule = ...` fetch here — REMOVE IT
-                    // ❌ DELETE the second `fullSchedule` fetch inside if(isRecurring) — REMOVE IT
-
-                    DateTime? nextDate;
-
-                    if (isRecurring) {
-                      nextDate =
-                          scheduledAtUtc; // ✅ reuse already fetched value
-
-                      switch (recurrence) {
-                        // continues below...
-                        case 'daily':
-                          nextDate = nextDate.add(const Duration(days: 1));
-                          break;
-
-                        case 'every_other_day':
-                          nextDate = nextDate.add(const Duration(days: 2));
-                          break;
-
-                        case 'weekly':
-                          final days = List<int>.from(
-                            fullSchedule['days_of_week'] ?? [],
-                          );
-
-                          if (days.isEmpty) {
-                            nextDate = nextDate.add(const Duration(days: 7));
-                          } else {
-                            final currentDay = nextDate.weekday % 7;
-
-                            int? found;
-
-                            for (final d in days) {
-                              if (d > currentDay) {
-                                found = d;
-                                break;
-                              }
-                            }
-
-                            found ??= days.first + 7;
-
-                            nextDate = nextDate.add(
-                              Duration(days: found - currentDay),
-                            );
-                          }
-
-                          break;
-
-                        case 'monthly':
-                          nextDate = DateTime(
-                            nextDate.year,
-                            nextDate.month + 1,
-                            nextDate.day,
-                            nextDate.hour,
-                            nextDate.minute,
-                          );
-                          break;
-                      }
-                    }
-
-                    await Supabase.instance.client
-                        .from('checkin_schedules')
-                        .update(
-                          isRecurring
-                              ? {
-                                  'status': 'pending',
-                                  'completed_at': DateTime.now()
-                                      .toIso8601String(),
-                                  'scheduled_at': nextDate!.toIso8601String(),
-                                  'reminder_sent': false,
-                                  'reminder_sent_at': null,
-                                }
-                              : isWithin5MinEarly
-                              ? {
-                                  'is_completed': true,
-                                  'completed_at': DateTime.now()
-                                      .toIso8601String(),
-                                  'status': 'completed',
-                                }
-                              : {
-                                  // ✅ Manual check-in — just log the time, keep status as-is
-                                  'completed_at': DateTime.now()
-                                      .toIso8601String(),
-                                },
-                        )
-                        .eq('id', widget.scheduleId);
-                    if (!mounted) return;
-
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          !isWithin5MinEarly
-                              ? "Manual check-in completed"
-                              : "Scheduled check-in completed",
-                        ),
-                      ),
-                    );
-                    final safety = ref.invalidate(safetyRepositoryProvider);
-
-                    final profile = await ref.read(
-                      currentUserProfileProvider.future,
-                    );
-                    if (profile == null) throw Exception('No profile');
-                    final response = await Supabase.instance.client
-                        .from('live_locations')
-                        .upsert({
-                          'user_id': profile.userId,
-                          'family_id': profile.familyId,
-                          'user_name': profile.fullName,
-                          'role': profile.role,
-                          'latitude': lat,
-                          'longitude': lng,
-                          'battery_level': level,
-                          'updated_at': DateTime.now().toIso8601String(),
-                        }, onConflict: 'user_id')
-                        .select();
-                    final members = await Supabase.instance.client
-                        .from('family_members')
-                        .select('user_id, role')
-                        .eq('family_id', profile.familyId);
-
-                    for (final m in members) {
-                      final targetUserId = m['user_id'];
-
-                      if (targetUserId == profile.userId ||
-                          (m['role'] != "leader" && m['role'] != "monitor")) {
-                        continue;
-                      }
-                      try {
-                        await Supabase.instance.client.functions.invoke(
-                          'push-router',
-                          body: {
-                            "target_user_id": targetUserId,
-                            "title": "Check-In",
-                            "body":
-                                "${profile.fullName ?? 'Someone'}: Checked in just now",
-                            "action": "check_in",
-                          },
-                        );
-                        setState(() {
-                          isLoad = false;
-                        });
-                      } catch (e) {
-                        print("Push failed: $e");
-                      }
-                    }
-                  },
+                  onPressed: isLoad ? null : _performCheckIn,
                   child: isLoad
                       ? SizedBox(
                           height: 25,
@@ -3892,6 +3409,309 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
         );
       },
     );
+  }
+
+  Future<void> _performCheckIn() async {
+    if (isLoad) return;
+    if (widget.profile == null) return;
+    setState(() {
+      isLoad = true;
+    });
+    try {
+      int level =
+          100; // Safe default for simulators and aggressive background iOS policies
+      try {
+        final battery = Battery();
+        level = await battery.batteryLevel;
+      } catch (e) {
+        debugPrint(
+          'Battery info not available over isolate, using default: $e',
+        );
+      }
+
+      final defaultMsg = "Checked in from Current Location.";
+
+      bool gpsSuccess = false;
+      double lat = 0.0;
+      double lng = 0.0;
+
+      try {
+        bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+        if (serviceEnabled) {
+          LocationPermission permission = await Geolocator.checkPermission();
+          if (permission == LocationPermission.denied) {
+            permission = await Geolocator.requestPermission();
+          }
+          if (permission == LocationPermission.deniedForever) {
+            setState(() {
+              isLoad = false;
+            });
+            throw Exception(
+              'Location permissions are permanently denied, we cannot request permissions. Please enable in Settings.',
+            );
+          }
+
+          if (permission == LocationPermission.whileInUse ||
+              permission == LocationPermission.always) {
+            // First attempt: High accuracy, short timeout
+            try {
+              final position = await Geolocator.getCurrentPosition(
+                locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.high,
+                ),
+                timeLimit: const Duration(seconds: 5),
+              );
+              lat = position.latitude;
+              lng = position.longitude;
+              gpsSuccess = true;
+            } catch (_) {
+              setState(() {
+                isLoad = false;
+              });
+              // Fallback 1: Low accuracy (Cell tower/Wi-Fi), very fast
+              try {
+                final position = await Geolocator.getCurrentPosition(
+                  locationSettings: const LocationSettings(
+                    accuracy: LocationAccuracy.low,
+                  ),
+                  timeLimit: const Duration(seconds: 4),
+                );
+                lat = position.latitude;
+                lng = position.longitude;
+                gpsSuccess = true;
+              } catch (_) {
+                setState(() {
+                  isLoad = false;
+                });
+                // Fallback 2: Last known position
+                final lastPos = await Geolocator.getLastKnownPosition();
+                if (lastPos != null) {
+                  lat = lastPos.latitude;
+                  lng = lastPos.longitude;
+                  gpsSuccess = true;
+                }
+              }
+            }
+          }
+        } else {
+          setState(() {
+            isLoad = false;
+          });
+          await Geolocator.openLocationSettings();
+          throw Exception('GPS Location Services are disabled on this device.');
+        }
+      } catch (e) {
+        setState(() {
+          isLoad = false;
+        });
+        if (e is Exception && e.toString().contains('permanently denied') ||
+            e.toString().contains('disabled')) {
+          rethrow;
+        }
+      }
+      final fullSchedule = await Supabase.instance.client
+          .from('checkin_schedules')
+          .select()
+          .eq('id', widget.scheduleId)
+          .single();
+
+      final recurrence = fullSchedule['recurrence'] as String?;
+      final scheduledAtUtc = DateTime.parse(
+        fullSchedule['scheduled_at'],
+      ).toUtc();
+      final nowUtc = DateTime.now().toUtc();
+
+      print("🕐 nowUtc: $nowUtc");
+      print("🕐 scheduledAtUtc: $scheduledAtUtc");
+      print(
+        "🕐 diff: ${scheduledAtUtc.difference(nowUtc).inMinutes} mins away",
+      );
+      _resolveDueSchedules(widget.profile.userId);
+      // ── Within 5 min early window? ───────────────────────────────────
+      final isWithin5MinEarly =
+          nowUtc.isAfter(scheduledAtUtc.subtract(const Duration(minutes: 5))) &&
+          nowUtc.isBefore(scheduledAtUtc.add(const Duration(minutes: 1)));
+
+      final isRecurring =
+          isWithin5MinEarly &&
+          (recurrence == 'daily' ||
+              recurrence == 'every_other_day' ||
+              recurrence == 'weekly' ||
+              recurrence == 'monthly');
+
+      // ── Insert check_in ──────────────────────────────────────────────
+      await Supabase.instance.client.from('check_ins').insert({
+        'family_id': widget.profile.familyId,
+        'user_id': widget.profile.userId,
+        'latitude': lat,
+        'longitude': lng,
+        'status_message': isWithin5MinEarly
+            ? "Scheduled check-in completed"
+            : "Manual check-in",
+      });
+
+      // ── Insert well_event ────────────────────────────────────────────
+      await logWellEvent(Supabase.instance.client, {
+        'family_id': widget.profile.familyId,
+        'user_id': widget.profile.userId,
+        'user_name': widget.profile.fullName,
+        'event_type': 'check_in',
+        'title': isWithin5MinEarly ? 'Scheduled Check-in' : 'Manual Check-in',
+        'description': isWithin5MinEarly
+            ? 'Scheduled check-in completed'
+            : 'Manual check-in outside schedule window',
+        'latitude': lat,
+        'longitude': lng,
+        'battery_level': level,
+      });
+
+      // ── Compute next date if recurring ───────────────────────────────
+      // ❌ DELETE the old `final schedule = ...` fetch here — REMOVE IT
+      // ❌ DELETE the second `fullSchedule` fetch inside if(isRecurring) — REMOVE IT
+
+      DateTime? nextDate;
+
+      if (isRecurring) {
+        nextDate = scheduledAtUtc; // ✅ reuse already fetched value
+
+        switch (recurrence) {
+          // continues below...
+          case 'daily':
+            nextDate = nextDate.add(const Duration(days: 1));
+            break;
+
+          case 'every_other_day':
+            nextDate = nextDate.add(const Duration(days: 2));
+            break;
+
+          case 'weekly':
+            final days = List<int>.from(fullSchedule['days_of_week'] ?? []);
+
+            if (days.isEmpty) {
+              nextDate = nextDate.add(const Duration(days: 7));
+            } else {
+              final currentDay = nextDate.weekday % 7;
+
+              int? found;
+
+              for (final d in days) {
+                if (d > currentDay) {
+                  found = d;
+                  break;
+                }
+              }
+
+              found ??= days.first + 7;
+
+              nextDate = nextDate.add(Duration(days: found - currentDay));
+            }
+
+            break;
+
+          case 'monthly':
+            nextDate = DateTime(
+              nextDate.year,
+              nextDate.month + 1,
+              nextDate.day,
+              nextDate.hour,
+              nextDate.minute,
+            );
+            break;
+        }
+      }
+
+      await Supabase.instance.client
+          .from('checkin_schedules')
+          .update(
+            isRecurring
+                ? {
+                    'status': 'pending',
+                    'completed_at': DateTime.now().toIso8601String(),
+                    'scheduled_at': nextDate!.toIso8601String(),
+                    'reminder_sent': false,
+                    'reminder_sent_at': null,
+                  }
+                : isWithin5MinEarly
+                ? {
+                    'is_completed': true,
+                    'completed_at': DateTime.now().toIso8601String(),
+                    'status': 'completed',
+                  }
+                : {
+                    // ✅ Manual check-in — just log the time, keep status as-is
+                    'completed_at': DateTime.now().toIso8601String(),
+                  },
+          )
+          .eq('id', widget.scheduleId);
+      if (!mounted) return;
+
+      setState(() {
+        isLoad = false;
+      });
+      // Full-screen confirmation first: the elderly user must see clearly
+      // that the check-in is done before the push work continues.
+      showCheckInSuccess(context);
+      ref.invalidate(safetyRepositoryProvider);
+
+      final profile = await ref.read(currentUserProfileProvider.future);
+      if (profile == null) throw Exception('No profile');
+      final response =
+          await Supabase.instance.client.from('live_locations').upsert({
+            'user_id': profile.userId,
+            'family_id': profile.familyId,
+            'user_name': profile.fullName,
+            'role': profile.role,
+            'latitude': lat,
+            'longitude': lng,
+            'battery_level': level,
+            'updated_at': DateTime.now().toIso8601String(),
+          }, onConflict: 'user_id').select();
+      final members = await Supabase.instance.client
+          .from('family_members')
+          .select('user_id, role')
+          .eq('family_id', profile.familyId);
+
+      for (final m in members) {
+        final targetUserId = m['user_id'];
+
+        if (targetUserId == profile.userId ||
+            (m['role'] != "leader" && m['role'] != "monitor")) {
+          continue;
+        }
+        try {
+          await Supabase.instance.client.functions.invoke(
+            'push-router',
+            body: {
+              "target_user_id": targetUserId,
+              "title": "Check-In",
+              "body": "${profile.fullName ?? 'Someone'}: Checked in just now",
+              "action": "check_in",
+            },
+          );
+          setState(() {
+            isLoad = false;
+          });
+        } catch (e) {
+          print("Push failed: $e");
+        }
+      }
+    } catch (e) {
+      debugPrint('Check-in failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Check-in failed. Please try again.'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+    } finally {
+      if (mounted && isLoad) {
+        setState(() {
+          isLoad = false;
+        });
+      }
+    }
   }
 
   Widget _timeBox(String value, String label) {

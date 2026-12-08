@@ -20,10 +20,12 @@ import 'package:well_check_v3/features/command_center/calendar_sheet.dart';
 import 'package:well_check_v3/features/driving_detection/life360_screen.dart';
 import 'package:well_check_v3/features/messaging/family_chat_screen.dart';
 import 'package:well_check_v3/features/profile/profile_settings_view.dart';
+import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 import 'package:well_check_v3/features/dashboard/widgets/pending_actions_card.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/data/medication_provider.dart';
+import '../../core/data/resilient_stream.dart';
 import '../../core/data/tools_repository.dart';
 import '../../core/navigation/shield_router.dart';
 import '../../core/notifications/push_notification_service.dart';
@@ -67,12 +69,26 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   // Pulsing animation for mic aura
   late AnimationController _pulseController;
   late Animation<double> _pulseAnimation;
-  String? _loggingMedicationId;
+  // Per-medication in-flight tracking: logging one dose must not block the
+  // other medications while its notification/push work finishes.
+  final Set<String> _loggingMedicationIds = <String>{};
+  bool _isLoggingMed(String medId) => _loggingMedicationIds.contains(medId);
   Map<String, dynamic>? missedCheckIn;
   final notesController = TextEditingController();
   final notesFocus = FocusNode();
   late Stream<List<Map<String, dynamic>>> _missedStream;
-  String? _avatarUrl;
+  String? _schedulesKey;
+  Stream<List<Map<String, dynamic>>>? _schedulesStream;
+
+  // The server only flags a check-in as missed ~1 minute after it is due.
+  // _localDue remembers the occurrence whose countdown already ran out so the
+  // missed card can be shown immediately; _acknowledgedDue keeps that same
+  // occurrence from re-opening the card after the user tapped I'M OKAY.
+  DateTime? _localDue;
+  DateTime? _acknowledgedDue;
+  Timer? _dueTimer;
+  DateTime? _dueTimerTarget;
+  String? _avatarDisplayUrl;
 
   //late final Life360LocationService locationService;
 
@@ -134,10 +150,55 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   void dispose() {
     // locationService.dispose();
     _sosTimer?.cancel();
+    _dueTimer?.cancel();
     _pulseController.dispose();
     _speech.stop();
     _tts.stop();
     super.dispose();
+  }
+
+  /// Fires once when the next check-in countdown reaches 00:00 so the missed
+  /// state appears right away instead of waiting for the server status change.
+  void _armDueTimer(DateTime nextCheckin) {
+    if (_localDue == nextCheckin ||
+        _acknowledgedDue == nextCheckin ||
+        _dueTimerTarget == nextCheckin) {
+      return;
+    }
+    _dueTimer?.cancel();
+    _dueTimerTarget = nextCheckin;
+    final remaining = nextCheckin.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      // A setState during build is not allowed; wait for the frame to finish.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _markDue(nextCheckin);
+      });
+      return;
+    }
+    _dueTimer = Timer(remaining, () => _markDue(nextCheckin));
+  }
+
+  void _markDue(DateTime nextCheckin) {
+    if (!mounted || _acknowledgedDue == nextCheckin) return;
+    setState(() {
+      _localDue = nextCheckin;
+      _dueTimer = null;
+      _dueTimerTarget = null;
+    });
+  }
+
+  /// Keeps a single subscription to the check-in schedules per user. Creating
+  /// the stream inside build() re-subscribed to realtime on every rebuild,
+  /// which repeatedly timed out and left the countdown card without data.
+  Stream<List<Map<String, dynamic>>> _checkinSchedulesStream(
+    SafetyRepository safetyRepo,
+    String userId,
+  ) {
+    if (_schedulesKey != userId || _schedulesStream == null) {
+      _schedulesKey = userId;
+      _schedulesStream = safetyRepo.streamMyCheckinSchedules(userId);
+    }
+    return _schedulesStream!;
   }
 
   Future<List<Map<String, dynamic>>> getMissedCheckIns(String userId) async {
@@ -184,28 +245,34 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       'Emergency escalation - repeated no-check-in alert',
     };
 
-    return Supabase.instance.client
-        .from('check_ins')
-        .stream(primaryKey: ['id'])
-        .eq('user_id', userId) // filter on the server
-        .order('created_at', ascending: false) // newest first
-        .limit(10)
-        .map((rows) {
-          if (rows.isEmpty) {
-            print("eptyyy");
-            print("eptyyy");
-            return <Map<String, dynamic>>[];
-          }
+    // rows are already newest first; if the latest row is a real check-in the
+    // missed state is resolved.
+    List<Map<String, dynamic>> latestMissed(List<Map<String, dynamic>> rows) {
+      if (rows.isEmpty) return <Map<String, dynamic>>[];
+      return missedStatuses.contains(rows.first['status_message'])
+          ? [rows.first]
+          : <Map<String, dynamic>>[];
+    }
 
-          // rows are already newest first
-          final latest = rows.first;
-          print(latest['status_message']);
-          print("latestlay");
-          // If the latest row is a real check-in, the missed state is resolved
-          return missedStatuses.contains(latest['status_message'])
-              ? [latest]
-              : <Map<String, dynamic>>[];
-        });
+    return resilientRealtimeStream<List<Map<String, dynamic>>>(
+      debugLabel: 'senior_check_ins',
+      realtime: () => Supabase.instance.client
+          .from('check_ins')
+          .stream(primaryKey: ['id'])
+          .eq('user_id', userId) // filter on the server
+          .order('created_at', ascending: false) // newest first
+          .limit(10)
+          .map(latestMissed),
+      fetch: () async {
+        final rows = await Supabase.instance.client
+            .from('check_ins')
+            .select()
+            .eq('user_id', userId)
+            .order('created_at', ascending: false)
+            .limit(10);
+        return latestMissed(List<Map<String, dynamic>>.from(rows));
+      },
+    );
   }
 
   Future<void> _logAsNeededDose(
@@ -216,13 +283,17 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   ) async {
     final supabase = Supabase.instance.client;
 
+    final loggedLabel = DateFormat('d MMM yyyy, h:mm a').format(now.toLocal());
+    final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+
     await logWellEvent(supabase, {
       'family_id': profile.familyId,
       'user_id': profile.userId,
+      'user_name': profile.fullName,
       'event_type': 'medication_logged',
-      'title': 'Medication Taken',
+      'title': 'Dose Logged',
       'description':
-          '${profile.fullName ?? 'Someone'} logged ${med.medicationName} (${med.dosage})',
+          '${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix (as needed) · Logged: $loggedLabel',
       'battery_level': batteryLevel,
     });
 
@@ -251,9 +322,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
           'push-router',
           body: {
             "target_user_id": targetUserId,
-            "title": "Medications",
+            "title": "Dose Logged",
             "body":
-                "${profile.fullName ?? 'Someone'}: ${med.medicationName} dose logged",
+                "${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix (as needed)\nLogged: $loggedLabel",
             "action": "log_dose",
           },
         );
@@ -268,10 +339,10 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
     DateTime? doseScheduledAt,
     List<DoseLog>? knownLogs,
   }) async {
-    if (_loggingMedicationId != null) return;
+    if (_loggingMedicationIds.contains(med.id)) return;
 
     setState(() {
-      _loggingMedicationId = med.id;
+      _loggingMedicationIds.add(med.id);
     });
 
     try {
@@ -317,13 +388,22 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
         return;
       }
 
+      final doseLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(outcome.scheduledAt.toLocal());
+      final loggedLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(DateTime.now());
+      final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
+        'user_name': profile.fullName,
         'event_type': 'medication_logged',
-        'title': 'Medication Taken',
+        'title': 'Dose Logged',
         'description':
-            '${profile.fullName ?? 'Someone'} logged ${med.medicationName} (${med.dosage})',
+            '${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix · Dose: $doseLabel · Logged: $loggedLabel',
         'battery_level': batteryLevel,
       });
 
@@ -363,9 +443,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
             'push-router',
             body: {
               "target_user_id": targetUserId,
-              "title": "Medications",
+              "title": "Dose Logged",
               "body":
-                  "${profile.fullName ?? 'Someone'}: ${med.medicationName} dose logged",
+                  "${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix\nDose: $doseLabel\nLogged: $loggedLabel",
               "action": "log_dose",
             },
           );
@@ -385,11 +465,8 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
         );
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _loggingMedicationId = null;
-        });
-      }
+      _loggingMedicationIds.remove(med.id);
+      if (mounted) setState(() {});
     }
   }
 
@@ -1147,7 +1224,12 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
           .eq('id', userId)
           .maybeSingle();
       if (result != null && result['avatar_url'] != null && mounted) {
-        setState(() => _avatarUrl = result['avatar_url'] as String);
+        final url = result['avatar_url'] as String;
+        setState(() {
+          // Stamp once here instead of in build(), so rebuilds reuse the same
+          // image URL and the avatar stops reloading/blinking.
+          _avatarDisplayUrl = '$url?t=${DateTime.now().millisecondsSinceEpoch}';
+        });
       }
     } catch (_) {}
   }
@@ -1181,8 +1263,11 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       });
       final profile = await ref.read(currentUserProfileProvider.future);
 
-      if (missedCheckIn == null) return;
       if (profile == null) return;
+      // The missed card can open before the server writes the missed row, so
+      // fall back to the profile when no row exists yet.
+      final familyId =
+          missedCheckIn?['family_id'] as String? ?? profile.familyId;
       double lat = 0.0;
       double lng = 0.0;
       bool gpsSuccess = false;
@@ -1262,7 +1347,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
         }
       }
       await logWellEvent(Supabase.instance.client, {
-        'family_id': missedCheckIn!['family_id'],
+        'family_id': familyId,
         'user_id': profile.userId,
         'user_name': profile.fullName,
         'event_type': 'missed_checkin_acknowledged',
@@ -1290,14 +1375,14 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       if (!mounted) return;
 
       setState(() {
+        _acknowledgedDue = _localDue;
+        _localDue = null;
         missedCheckIn = null;
         notesController.clear();
         imOkayLoad = false;
       });
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Check-in acknowledged successfully')),
-      );
+      showCheckInSuccess(context);
     } catch (e) {
       debugPrint('Acknowledge missed check-in error: $e');
 
@@ -1560,15 +1645,15 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                       width: 2,
                                     ),
                                   ),
-                                  child: _avatarUrl != null
+                                  child: _avatarDisplayUrl != null
                                       ? ClipRRect(
                                           borderRadius: BorderRadius.circular(
                                             26,
                                           ),
                                           child: Image.network(
-                                            '${_avatarUrl}?t=${DateTime.now().millisecondsSinceEpoch}' ??
-                                                "",
+                                            _avatarDisplayUrl!,
                                             fit: BoxFit.cover,
+                                            gaplessPlayback: true,
                                           ),
                                         )
                                       : const Icon(
@@ -1601,25 +1686,20 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                 stream: _missedStream,
                                 builder: (context, snapshot) {
                                   final missed = snapshot.data ?? [];
+                                  final locallyDue = _localDue != null;
 
-                                  print(
-                                    "STREAM STATE: ${snapshot.connectionState}",
-                                  );
-                                  print("STREAM ERROR: ${snapshot.error}");
-                                  print("STREAM DATA: ${snapshot.data}");
-
-                                  // final missed = snapshot.data ?? [];
-
-                                  print("MISSED COUNT: ${missed.length}");
-
-                                  if (missed.isEmpty) {
+                                  if (missed.isEmpty && !locallyDue) {
                                     missedCheckIn = null;
                                     return const SizedBox();
                                   }
 
-                                  missedCheckIn = missed.first;
-
-                                  final latestMissed = missed.first;
+                                  // The card can be shown before the server
+                                  // writes the missed row; only the server row
+                                  // carries the family id, which _imOkayPressed
+                                  // falls back to the profile.
+                                  missedCheckIn = missed.isEmpty
+                                      ? null
+                                      : missed.first;
 
                                   return Container(
                                     margin: const EdgeInsets.only(
@@ -1631,185 +1711,161 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                     padding: const EdgeInsets.all(16),
                                     decoration: BoxDecoration(
                                       color: Colors.white,
-                                      borderRadius: BorderRadius.circular(12),
-                                      //  border: Border.all(color: Colors.orange),
+                                      borderRadius: BorderRadius.circular(24),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(
+                                            alpha: 0.05,
+                                          ),
+                                          blurRadius: 12,
+                                          offset: const Offset(0, 4),
+                                        ),
+                                      ],
                                     ),
                                     child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.center,
                                       children: [
                                         Container(
-                                          padding: const EdgeInsets.all(16),
-
-                                          decoration: BoxDecoration(
+                                          padding: const EdgeInsets.all(20),
+                                          decoration: const BoxDecoration(
                                             shape: BoxShape.circle,
-                                            color: ShieldColors.tealWash,
+                                            color: ShieldColors.softMint,
                                           ),
-                                          child: Icon(
-                                            Icons.notifications_active_outlined,
+                                          child: const Icon(
+                                            Icons
+                                                .notification_important_outlined,
                                             color: ShieldColors.activeTeal,
-                                            size: 32,
+                                            size: 46,
                                           ),
                                         ),
-                                        const SizedBox(height: 12),
-
-                                        Text(
-                                          "You missed your\n scheduled check-in",
+                                        const SizedBox(height: 18),
+                                        const Text(
+                                          'You missed your\nscheduled check-in',
                                           textAlign: TextAlign.center,
                                           style: TextStyle(
-                                            fontSize: 20,
-
-                                            fontWeight: FontWeight.bold,
+                                            fontSize: 30,
+                                            height: 1.2,
+                                            fontWeight: FontWeight.w800,
                                             color: ShieldColors.activeTeal,
                                           ),
                                         ),
+                                        const SizedBox(height: 20),
+                                        GestureDetector(
+                                          onTap: () async {
+                                            if (imOkayLoad) return;
+                                            await _imOkayPressed();
 
-                                        // SizedBox(height: 10),
-                                        // const Row(
-                                        //   children: [
-                                        //     Icon(
-                                        //       Icons.warning_amber_rounded,
-                                        //       color: Colors.orange,
-                                        //     ),
-                                        //     SizedBox(width: 8),
-                                        //     Expanded(
-                                        //       child: Text(
-                                        //         "You missed your scheduled check-in",
-                                        //         style: TextStyle(
-                                        //           fontSize: 16,
-                                        //           fontWeight: FontWeight.bold,
-                                        //         ),
-                                        //       ),
-                                        //     ),
-                                        //   ],
-                                        // ),
-                                        const SizedBox(height: 18),
+                                            if (!mounted) return;
 
-                                        Column(
-                                          children: [
-                                            GestureDetector(
-                                              onTap: () async {
-                                                if (imOkayLoad) return;
-                                                await _imOkayPressed();
-
-                                                if (!mounted) return;
-
-                                                setState(() {
-                                                  missedCheckIn = null;
-                                                });
-                                              },
-                                              child: Container(
-                                                width: double.infinity,
-                                                padding: EdgeInsets.all(14),
-                                                decoration: BoxDecoration(
-                                                  color:
-                                                      ShieldColors.activeTeal,
-
-                                                  borderRadius:
-                                                      BorderRadius.circular(12),
-                                                ),
-                                                child: imOkayLoad
-                                                    ? Center(
-                                                        child:
-                                                            CircularProgressIndicator(
-                                                              color:
-                                                                  Colors.white,
-                                                            ),
-                                                      )
-                                                    : Row(
-                                                        mainAxisAlignment:
-                                                            MainAxisAlignment
-                                                                .center,
-                                                        children: [
-                                                          Icon(
-                                                            Icons
-                                                                .check_circle_outline,
-                                                            color: Colors.white,
-                                                          ),
-                                                          SizedBox(width: 10),
-                                                          SizedBox(
-                                                            child: const Text(
-                                                              "I'M OKAY",
-                                                              style: TextStyle(
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .bold,
-                                                                color: Colors
-                                                                    .white,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                              ),
+                                            setState(() {
+                                              missedCheckIn = null;
+                                            });
+                                          },
+                                          child: Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.symmetric(
+                                              vertical: 20,
+                                              horizontal: 16,
                                             ),
-
-                                            const SizedBox(height: 12),
-                                            GestureDetector(
-                                              onTap: () async {
-                                                _startSosCountdown();
-                                              },
-                                              child: Container(
-                                                width: double.infinity,
-                                                decoration: BoxDecoration(
-                                                  color: Colors.red,
-
-                                                  borderRadius:
-                                                      BorderRadius.circular(12),
-                                                ),
-                                                padding: EdgeInsets.all(14),
-                                                child: Row(
-                                                  mainAxisAlignment:
-                                                      MainAxisAlignment.center,
-                                                  children: [
-                                                    Icon(
-                                                      Icons.sports_soccer_sharp,
-                                                      color: Colors.white,
-                                                    ),
-                                                    SizedBox(width: 10),
-                                                    SizedBox(
-                                                      child: const Text(
-                                                        "I NEED HELP",
+                                            decoration: BoxDecoration(
+                                              color: ShieldColors.activeTeal,
+                                              borderRadius:
+                                                  BorderRadius.circular(16),
+                                            ),
+                                            child: imOkayLoad
+                                                ? const Center(
+                                                    child:
+                                                        CircularProgressIndicator(
+                                                          color: Colors.white,
+                                                        ),
+                                                  )
+                                                : Row(
+                                                    mainAxisAlignment:
+                                                        MainAxisAlignment
+                                                            .center,
+                                                    children: const [
+                                                      Icon(
+                                                        Icons
+                                                            .check_circle_outline,
+                                                        size: 30,
+                                                        color: Colors.white,
+                                                      ),
+                                                      SizedBox(width: 12),
+                                                      Text(
+                                                        "I'M OKAY",
                                                         style: TextStyle(
+                                                          fontSize: 26,
+                                                          letterSpacing: 0.8,
                                                           fontWeight:
-                                                              FontWeight.bold,
+                                                              FontWeight.w800,
                                                           color: Colors.white,
                                                         ),
                                                       ),
-                                                    ),
-                                                  ],
+                                                    ],
+                                                  ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        GestureDetector(
+                                          onTap: () async {
+                                            _startSosCountdown();
+                                          },
+                                          child: Container(
+                                            width: double.infinity,
+                                            decoration: BoxDecoration(
+                                              color: ShieldColors.urgentRed,
+                                              borderRadius:
+                                                  BorderRadius.circular(16),
+                                            ),
+                                            padding: const EdgeInsets.symmetric(
+                                              vertical: 20,
+                                              horizontal: 16,
+                                            ),
+                                            child: Row(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.center,
+                                              children: const [
+                                                Icon(
+                                                  Icons.support,
+                                                  size: 32,
+                                                  color: Colors.white,
                                                 ),
+                                                SizedBox(width: 12),
+                                                Text(
+                                                  "I NEED HELP",
+                                                  style: TextStyle(
+                                                    fontSize: 26,
+                                                    letterSpacing: 0.8,
+                                                    fontWeight: FontWeight.w800,
+                                                    color: Colors.white,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        TextField(
+                                          controller: notesController,
+                                          maxLines: 1,
+                                          textAlign: TextAlign.start,
+                                          focusNode: notesFocus,
+                                          decoration: InputDecoration(
+                                            fillColor: ShieldColors.tealWash,
+                                            hintText: "Add a note (optional)",
+                                            prefixIcon: Icon(
+                                              Icons.edit,
+                                              color: Colors.grey.shade500,
+                                              size: 15,
+                                            ),
+                                            enabledBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: ShieldColors.tealWash,
                                               ),
                                             ),
-                                            const SizedBox(height: 12),
-
-                                            TextField(
-                                              controller: notesController,
-                                              maxLines: 1,
-                                              textAlign: TextAlign.start,
-                                              focusNode: notesFocus,
-                                              decoration: InputDecoration(
-                                                fillColor:
-                                                    ShieldColors.tealWash,
-                                                hintText:
-                                                    "Add a note (Optional)",
-
-                                                prefixIcon: Icon(
-                                                  Icons.edit,
-                                                  color: Colors.grey.shade500,
-                                                  size: 15,
-                                                ),
-                                                enabledBorder:
-                                                    OutlineInputBorder(
-                                                      borderSide: BorderSide(
-                                                        color: ShieldColors
-                                                            .tealWash,
-                                                      ),
-                                                    ),
-                                                border: OutlineInputBorder(),
-                                              ),
-                                            ),
-                                          ],
+                                            border: OutlineInputBorder(),
+                                          ),
                                         ),
                                       ],
                                     ),
@@ -2770,8 +2826,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                                                           34,
                                                                       child: ElevatedButton(
                                                                         onPressed:
-                                                                            _loggingMedicationId ==
-                                                                                med.id
+                                                                            _isLoggingMed(
+                                                                              med.id,
+                                                                            )
                                                                             ? null
                                                                             : () => _logDose(
                                                                                 med,
@@ -2796,8 +2853,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                                                         ),
 
                                                                         child:
-                                                                            _loggingMedicationId ==
-                                                                                med.id
+                                                                            _isLoggingMed(
+                                                                              med.id,
+                                                                            )
                                                                             ? const SizedBox(
                                                                                 width: 14,
                                                                                 height: 14,
@@ -2851,14 +2909,12 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                     ),
                                     const SizedBox(height: 24),
                                     StreamBuilder<List<Map<String, dynamic>>>(
-                                      stream: safetyRepo
-                                          .streamMyCheckinSchedules(
-                                            profileAsync.value!.userId,
-                                          ),
+                                      stream: _checkinSchedulesStream(
+                                        safetyRepo,
+                                        profileAsync.value!.userId,
+                                      ),
                                       builder: (context, snapshot) {
                                         final schedules = snapshot.data ?? [];
-                                        print("schedules");
-                                        print(schedules);
                                         if (schedules.isEmpty) {
                                           return const SizedBox.shrink();
                                         }
@@ -2883,6 +2939,17 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
 
                                         if (nextCheckin == null ||
                                             selectedSchedule == null) {
+                                          return const SizedBox.shrink();
+                                        }
+
+                                        // Arm the local "missed now" transition
+                                        // so the missed card opens the second
+                                        // the countdown ends.
+                                        _armDueTimer(nextCheckin);
+                                        if (_localDue == nextCheckin ||
+                                            _acknowledgedDue == nextCheckin) {
+                                          // The missed card has taken over this
+                                          // occurrence.
                                           return const SizedBox.shrink();
                                         }
 
@@ -3220,11 +3287,16 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   }
 
   DateTime? _getNextCheckinTime(Map<String, dynamic> schedule) {
+    // An occurrence stays visible after it is due so the countdown can sit at
+    // 00:00 and the "I'm OK / I need help" screen can open. Anything older than
+    // a day is stale (the cron should have advanced it) and is skipped.
+    final staleCutoff = DateTime.now().subtract(const Duration(hours: 24));
+
     // use next generated occurrence if available
     if (schedule['scheduled_at'] != null) {
       final next = DateTime.parse(schedule['scheduled_at']).toLocal();
 
-      if (next.isBefore(DateTime.now())) {
+      if (next.isBefore(staleCutoff)) {
         return null;
       }
 
@@ -3248,7 +3320,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       minute,
     );
 
-    if (checkin.isBefore(DateTime.now())) {
+    if (checkin.isBefore(staleCutoff)) {
       return null;
     }
 
@@ -4134,15 +4206,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                         .eq('id', widget.scheduleId);
                     if (!mounted) return;
 
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          !isWithin5MinEarly
-                              ? "Manual check-in completed"
-                              : "Scheduled check-in completed",
-                        ),
-                      ),
-                    );
+                    showCheckInSuccess(context);
                     final safety = ref.invalidate(safetyRepositoryProvider);
 
                     final profile = await ref.read(

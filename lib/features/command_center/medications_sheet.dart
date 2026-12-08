@@ -187,13 +187,22 @@ class _MedicationsSheetState extends ConsumerState<MedicationsSheet> {
         return;
       }
 
+      final doseLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(outcome.scheduledAt.toLocal());
+      final loggedLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(DateTime.now());
+      final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
+        'user_name': profile.fullName,
         'event_type': 'medication_logged',
-        'title': 'Medication Taken',
+        'title': 'Dose Logged',
         'description':
-            '${profile.fullName ?? 'Someone'} logged ${med.medicationName} (${med.dosage})',
+            '${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix · Dose: $doseLabel · Logged: $loggedLabel',
         'battery_level': batteryLevel,
       });
 

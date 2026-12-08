@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../main.dart';
+import 'resilient_stream.dart';
 
 part 'safety_repository.g.dart';
 
@@ -452,31 +453,54 @@ class SafetyRepository {
   }
 
   Stream<List<Map<String, dynamic>>> streamMyCheckinSchedules(String userId) {
-    return Supabase.instance.client
-        .from('checkin_schedules')
-        .stream(primaryKey: ['id'])
-        .eq('assigned_user_id', userId)
-        .map(
-          (data) => data.where((e) {
-            return e['is_completed'] != true;
-          }).toList(),
-        );
+    List<Map<String, dynamic>> keepPending(List<Map<String, dynamic>> data) {
+      return data.where((e) => e['is_completed'] != true).toList();
+    }
+
+    return resilientRealtimeStream<List<Map<String, dynamic>>>(
+      debugLabel: 'checkin_schedules',
+      realtime: () => _supabase
+          .from('checkin_schedules')
+          .stream(primaryKey: ['id'])
+          .eq('assigned_user_id', userId)
+          .map(keepPending),
+      fetch: () async {
+        final data = await _supabase
+            .from('checkin_schedules')
+            .select()
+            .eq('assigned_user_id', userId);
+        return keepPending(List<Map<String, dynamic>>.from(data));
+      },
+    );
   }
 
   Stream<List<Map<String, dynamic>>> streamLeaderSchedules(String familyId) {
     //final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
 
-    return Supabase.instance.client
-        .from('checkin_schedules')
-        .stream(primaryKey: ['id'])
-        .map((data) {
-          return data.where((e) {
-            return e['family_id'] == familyId &&
-                // e['checkin_date'] == today &&
-                e['is_active'] == true &&
-                e['is_completed'] != true;
-          }).toList();
-        });
+    List<Map<String, dynamic>> keepActive(List<Map<String, dynamic>> data) {
+      return data.where((e) {
+        return e['family_id'] == familyId &&
+            // e['checkin_date'] == today &&
+            e['is_active'] == true &&
+            e['is_completed'] != true;
+      }).toList();
+    }
+
+    return resilientRealtimeStream<List<Map<String, dynamic>>>(
+      debugLabel: 'leader_checkin_schedules',
+      realtime: () => _supabase
+          .from('checkin_schedules')
+          .stream(primaryKey: ['id'])
+          .map(keepActive),
+      fetch: () async {
+        final data = await _supabase
+            .from('checkin_schedules')
+            .select()
+            .eq('family_id', familyId)
+            .eq('is_active', true);
+        return keepActive(List<Map<String, dynamic>>.from(data));
+      },
+    );
   }
 }
 

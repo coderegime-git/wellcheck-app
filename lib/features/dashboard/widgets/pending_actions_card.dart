@@ -411,13 +411,30 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
       );
       if (!outcome.didLog) return;
 
+      final nowLocal = DateTime.now();
+      final doseLocal = outcome.scheduledAt.toLocal();
+      final doseLabel = DateFormat('d MMM yyyy, h:mm a').format(doseLocal);
+      final acknowledgedLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(nowLocal);
+      final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+      // Spell out what the dated dose was, so family isn't left guessing
+      // whether the acknowledgement is for a missed or an upcoming dose.
+      final isAsNeeded = med.recurrence == 'as_needed';
+      final doseLineLabel = isAsNeeded
+          ? 'Dose'
+          : (doseLocal.isBefore(nowLocal) ? 'Missed dose' : 'Scheduled dose');
+
       await logWellEvent(supabase, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
+        'user_name': profile.fullName,
         'event_type': 'medication_not_taken',
-        'title': 'Medication Not Taken',
+        'title': doseLineLabel == 'Missed dose'
+            ? 'Missed Dose'
+            : 'Dose Not Taken',
         'description':
-            '${profile.fullName ?? 'Someone'} did not take ${med.medicationName} ($reason)',
+            '${profile.fullName ?? 'Someone'} marked ${med.medicationName}$dosageSuffix as not taken ($reason) · $doseLineLabel: $doseLabel · Acknowledged: $acknowledgedLabel',
       });
 
       ref.invalidate(doseLogsProvider(med.id));
@@ -446,9 +463,11 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
             'push-router',
             body: {
               "target_user_id": targetUserId,
-              "title": "Medications",
+              "title": doseLineLabel == 'Missed dose'
+                  ? "Missed Dose"
+                  : "Dose Not Taken",
               "body":
-                  "${profile.fullName ?? 'Someone'}: ${med.medicationName} not taken ($reason)",
+                  "${profile.fullName ?? 'Someone'} marked ${med.medicationName}$dosageSuffix as not taken ($reason)\n$doseLineLabel: $doseLabel\nAcknowledged: $acknowledgedLabel",
               "action": "not_taken",
             },
           );
@@ -508,13 +527,22 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
         return;
       }
 
+      final doseLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(outcome.scheduledAt.toLocal());
+      final loggedLabel = DateFormat(
+        'd MMM yyyy, h:mm a',
+      ).format(DateTime.now());
+      final dosageSuffix = med.dosage.isEmpty ? '' : ' (${med.dosage})';
+
       await logWellEvent(Supabase.instance.client, {
         'family_id': profile.familyId,
         'user_id': profile.userId,
+        'user_name': profile.fullName,
         'event_type': 'medication_logged',
-        'title': 'Medication Taken',
+        'title': 'Dose Logged',
         'description':
-            '${profile.fullName ?? 'Someone'} logged ${med.medicationName} (${med.dosage})',
+            '${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix · Dose: $doseLabel · Logged: $loggedLabel',
         'battery_level': batteryLevel,
       });
 
@@ -555,9 +583,9 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
             'push-router',
             body: {
               "target_user_id": targetUserId,
-              "title": "Medications",
+              "title": "Dose Logged",
               "body":
-                  "${profile.fullName ?? 'Someone'}: ${med.medicationName} dose logged",
+                  "${profile.fullName ?? 'Someone'} logged ${med.medicationName}$dosageSuffix\nDose: $doseLabel\nLogged: $loggedLabel",
               "action": "log_dose",
             },
           );

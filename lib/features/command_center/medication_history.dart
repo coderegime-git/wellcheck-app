@@ -386,7 +386,14 @@ class _MedicationHistoryScreenState
               //   'RAW scheduled_at TYPE: ${item['scheduled_at'].runtimeType}',
               // );
               final date = DateTime.parse(item['scheduled_at']).toLocal();
-              final created = DateTime.parse(item['created_at']).toLocal();
+              final created = DateTime.parse(
+                item['created_at'] ?? item['scheduled_at'],
+              ).toLocal();
+              final stamp = DateFormat('d MMM yyyy, h:mm a');
+              final scheduledLabel = 'Scheduled dose: ${stamp.format(date)}';
+              final loggedLabel = 'Logged: ${stamp.format(created)}';
+              final acknowledgedLabel =
+                  'Acknowledged: ${stamp.format(created)}';
               // print('PARSED: $date');
               //final date = DateTime.parse(item['scheduled_at']).toLocal();
               if (item['reason'] == 'testing') {
@@ -413,10 +420,9 @@ class _MedicationHistoryScreenState
                       SizedBox(height: 3),
                       Text(
                         status == 'missed'
-                            ? 'Missed at: ${DateFormat('dd MMM yyyy • hh:mm a').format(created)}'
-                            : status == "not_taken"
-                            ? "Marked at: ${DateFormat('dd MMM yyyy • hh:mm a').format(created)}"
-                            : 'Taken at: ${DateFormat('dd MMM yyyy • hh:mm a').format(created)}',
+                            ? 'Missed dose: ${stamp.format(date)}'
+                            : '$scheduledLabel\n'
+                                  '${status == "not_taken" ? acknowledgedLabel : loggedLabel}',
                       ),
                       SizedBox(height: 3),
                       if (status == "not_taken" && item['reason'] != null)

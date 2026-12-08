@@ -3,6 +3,53 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 
+/// Member avatar that keeps one image URL per avatar path.
+///
+/// The old in-card `?t=<current minute>` buster produced a new provider on
+/// every rebuild and once a minute, so the picture reloaded and blinked.
+class _MemberAvatar extends StatefulWidget {
+  const _MemberAvatar({required this.avatarUrl, required this.isAlert});
+
+  final String avatarUrl;
+  final bool isAlert;
+
+  @override
+  State<_MemberAvatar> createState() => _MemberAvatarState();
+}
+
+class _MemberAvatarState extends State<_MemberAvatar> {
+  late String _displayUrl = _stamp(widget.avatarUrl);
+
+  static String _stamp(String url) =>
+      '$url?t=${DateTime.now().millisecondsSinceEpoch}';
+
+  @override
+  void didUpdateWidget(covariant _MemberAvatar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.avatarUrl != widget.avatarUrl) {
+      _displayUrl = _stamp(widget.avatarUrl);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 48,
+      height: 48,
+      decoration: BoxDecoration(
+        color: widget.isAlert
+            ? ShieldColors.urgentRed.withValues(alpha: 0.1)
+            : ShieldColors.softMint,
+        shape: BoxShape.circle,
+        image: DecorationImage(
+          image: CachedNetworkImageProvider(_displayUrl),
+          fit: BoxFit.cover,
+        ),
+      ),
+    );
+  }
+}
+
 class ShieldMemberCard extends StatelessWidget {
   final String name;
   final String status;
@@ -110,32 +157,24 @@ class ShieldMemberCard extends StatelessWidget {
             // ── Header row ────────────────────────────────────────────────
             Row(
               children: [
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: isAlert
-                        ? ShieldColors.urgentRed.withValues(alpha: 0.1)
-                        : ShieldColors.softMint,
-                    shape: BoxShape.circle,
-                    image: avatarUrl != null
-                        ? DecorationImage(
-                            image: CachedNetworkImageProvider(
-                              '$avatarUrl?t=${DateTime.now().minute}',
-                            ),
-                            fit: BoxFit.cover,
-                          )
-                        : null,
-                  ),
-                  child: avatarUrl == null
-                      ? Icon(
+                avatarUrl != null
+                    ? _MemberAvatar(avatarUrl: avatarUrl!, isAlert: isAlert)
+                    : Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: isAlert
+                              ? ShieldColors.urgentRed.withValues(alpha: 0.1)
+                              : ShieldColors.softMint,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
                           isAlert ? Icons.face : Icons.person,
                           color: isAlert
                               ? ShieldColors.urgentRed
                               : ShieldColors.activeTeal,
-                        )
-                      : null,
-                ),
+                        ),
+                      ),
                 const SizedBox(width: 16),
                 Expanded(
                   child: Column(

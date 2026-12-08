@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:battery_plus/battery_plus.dart';
@@ -870,80 +871,32 @@ class _ScheduleCheckInSheetState extends ConsumerState<ScheduleCheckInSheet> {
             .select()
             .single();
       }
-      debugPrint("_selectedUserId");
-      debugPrint(_selectedUserId);
-      debugPrint("checkIn Local notification");
-
-      int level =
-          100; // Safe default for simulators and aggressive background iOS policies
-      try {
-        final battery = Battery();
-        level = await battery.batteryLevel;
-      } catch (e) {
-        debugPrint(
-          'Battery info not available over isolate, using default: $e',
-        );
-      }
-      await logWellEvent(Supabase.instance.client, {
-        'family_id': profile.familyId,
-        'user_id': profile.userId,
-        'user_name': profile.fullName,
-        'event_type': 'check_in',
-        'title': '✅ Check-In Scheduled',
-        'description': "Check-in schedule to ${_selectedUserName}",
-        'latitude': 0,
-        'longitude': 0,
-        'battery_level': level,
-      });
-      final response = await Supabase.instance.client.functions.invoke(
-        'checkin-reminder-cron',
-        body: {"schedule_id": scheduleRecord["id"]},
-      );
-
-      debugPrint(response.data.toString());
-      // Silent (just schedules locally on User B's device, no popup):
-
-      // Visible (shows a notification AND schedules):
-      final targetUser = await Supabase.instance.client
-          .from('profiles')
-          .select('fcm_token')
-          .eq('id', _selectedUserId!)
-          .maybeSingle();
-
-      final fcmToken = targetUser?['fcm_token'];
-
-      if (fcmToken != null && fcmToken.toString().isNotEmpty) {
-        await Supabase.instance.client.functions.invoke(
-          'push-router',
-          body: {
-            "target_user_id": _selectedUserId,
-            "action": "schedule_checkin",
-            "schedule": jsonEncode(scheduleRecord),
-          },
-        );
-
-        await Supabase.instance.client.functions.invoke(
-          'push-router',
-          body: {
-            "target_user_id": _selectedUserId,
-            "title": "✅ Check-In Scheduled",
-            "body": "You'll be reminded at ${_selectedTime!.format(context)}",
-            "action": "schedule_checkin",
-            "schedule": jsonEncode(scheduleRecord),
-          },
-        );
-      } else {
-        debugPrint('[CheckIn] Assigned user has no FCM token');
-      }
-
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+
+      // The schedule row is saved, so close the sheet now instead of keeping
+      // the loader up through the reminder/push round-trips below (edge
+      // function cold starts alone can take several seconds).
+      final messenger = ScaffoldMessenger.of(context);
+      final targetUserId = _selectedUserId;
+      final timeLabel = _selectedTime!.format(context);
+      context.pop();
+      messenger.showSnackBar(
         const SnackBar(
           content: Text('Check-in scheduled'),
           backgroundColor: Colors.teal,
         ),
       );
-      context.pop();
+
+      unawaited(
+        _postScheduleSideEffects(
+          client: Supabase.instance.client,
+          profile: profile,
+          schedule: scheduleRecord,
+          targetUserId: targetUserId,
+          assignedUserName: _selectedUserName,
+          timeLabel: timeLabel,
+        ),
+      );
     } catch (e) {
       debugPrint('[CheckIn] Error: $e');
       if (!mounted) return;
@@ -955,6 +908,92 @@ class _ScheduleCheckInSheetState extends ConsumerState<ScheduleCheckInSheet> {
       );
     } finally {
       if (mounted) setState(() => setCheckIn = false);
+    }
+  }
+
+  /// Registers the server reminder, logs the event and pushes the
+  /// notification for a freshly created schedule. Runs in the background so
+  /// the sheet closes as soon as the schedule is saved.
+  Future<void> _postScheduleSideEffects({
+    required SupabaseClient client,
+    required UserProfile profile,
+    required Map<String, dynamic> schedule,
+    required String? targetUserId,
+    required String? assignedUserName,
+    required String timeLabel,
+  }) async {
+    int level =
+        100; // Safe default for simulators and aggressive background iOS policies
+    try {
+      final battery = Battery();
+      level = await battery.batteryLevel;
+    } catch (e) {
+      debugPrint('Battery info not available over isolate, using default: $e');
+    }
+
+    try {
+      await logWellEvent(client, {
+        'family_id': profile.familyId,
+        'user_id': profile.userId,
+        'user_name': profile.fullName,
+        'event_type': 'check_in',
+        'title': '✅ Check-In Scheduled',
+        'description': "Check-in schedule to $assignedUserName",
+        'latitude': 0,
+        'longitude': 0,
+        'battery_level': level,
+      });
+    } catch (e) {
+      debugPrint('[CheckIn] logWellEvent failed: $e');
+    }
+
+    try {
+      final response = await client.functions.invoke(
+        'checkin-reminder-cron',
+        body: {"schedule_id": schedule["id"]},
+      );
+      debugPrint(response.data.toString());
+    } catch (e) {
+      debugPrint('[CheckIn] Reminder registration failed: $e');
+    }
+
+    if (targetUserId == null) return;
+
+    try {
+      final targetUser = await client
+          .from('profiles')
+          .select('fcm_token')
+          .eq('id', targetUserId)
+          .maybeSingle();
+
+      final fcmToken = targetUser?['fcm_token'];
+
+      if (fcmToken == null || fcmToken.toString().isEmpty) {
+        debugPrint('[CheckIn] Assigned user has no FCM token');
+        return;
+      }
+
+      await client.functions.invoke(
+        'push-router',
+        body: {
+          "target_user_id": targetUserId,
+          "action": "schedule_checkin",
+          "schedule": jsonEncode(schedule),
+        },
+      );
+
+      await client.functions.invoke(
+        'push-router',
+        body: {
+          "target_user_id": targetUserId,
+          "title": "✅ Check-In Scheduled",
+          "body": "You'll be reminded at $timeLabel",
+          "action": "schedule_checkin",
+          "schedule": jsonEncode(schedule),
+        },
+      );
+    } catch (e) {
+      debugPrint('[CheckIn] Push failed: $e');
     }
   }
 
