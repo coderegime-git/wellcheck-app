@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -155,6 +157,25 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
         }
       } catch (e) {
         debugPrint('[ProfileSetup] Medication scheduling failed: $e');
+      }
+
+      // New sign-up (any role): push the first battery / vitals row right away
+      // so the dashboard card is filled without the member doing anything.
+      try {
+        final profile = await ref.read(currentUserProfileProvider.future);
+        if (profile != null) {
+          unawaited(
+            ref
+                .read(healthRepositoryProvider)
+                .syncAfterSignup(
+                  userId: profile.userId,
+                  familyId: profile.familyId,
+                  userName: profile.fullName ?? name,
+                ),
+          );
+        }
+      } catch (e) {
+        debugPrint('[ProfileSetup] Signup sync failed: $e');
       }
       profileNode.unfocus();
       ageNode.unfocus();

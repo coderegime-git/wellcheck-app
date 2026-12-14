@@ -83,7 +83,7 @@ class AuthRepository {
     // 1. Insert Family
     final familyResponse = await _supabase
         .from('families')
-        .insert({'name': familyName})
+        .insert({'name': familyName, 'created_by': userId})
         .select('id')
         .single();
 

@@ -15,6 +15,7 @@ import 'package:well_check_v3/features/messaging/family_chat_screen.dart';
 import 'package:well_check_v3/features/dashboard/widgets/command_center_sheet.dart';
 import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 import 'package:well_check_v3/features/dashboard/widgets/pending_actions_card.dart';
+import 'package:well_check_v3/features/safety/widgets/emergency_alarm_card.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../../core/data/medication_provider.dart';
@@ -39,7 +40,7 @@ class StudentDashboard extends ConsumerStatefulWidget {
 
 class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   bool _sosCountdownActive = false;
-  int _sosCountdown = 5;
+  int _sosCountdown = 3;
   Timer? _sosTimer;
   Stream<List<Map<String, dynamic>>>? _safeZonesStream;
   Stream<List<Map<String, dynamic>>>? _activeMembersStream;
@@ -69,6 +70,10 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   // nudge turns into the missed card without waiting for the server row.
   Timer? _graceTimer;
   Map<String, dynamic>? missedCheckIn;
+  // The missed row the user just resolved with I NEED HELP. Hiding it locally
+  // clears the card the moment SOS fires instead of waiting for the round trip
+  // that acknowledges the row and refreshes the stream.
+  String? _dismissedMissedId;
   bool imOkayLoad = false;
   final notesController = TextEditingController();
   final notesFocus = FocusNode();
@@ -852,14 +857,14 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   //     _sosTimer?.cancel();
   //     setState(() {
   //       _sosCountdownActive = false;
-  //       _sosCountdown = 5;
+  //       _sosCountdown = 3;
   //     });
   //     return;
   //   }
   //
   //   setState(() {
   //     _sosCountdownActive = true;
-  //     _sosCountdown = 5;
+  //     _sosCountdown = 3;
   //   });
   //
   //   _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -876,7 +881,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   //           if (mounted) {
   //             setState(() {
   //               _sosCountdownActive = false;
-  //               _sosCountdown = 5;
+  //               _sosCountdown = 3;
   //             });
   //             ScaffoldMessenger.of(context).showSnackBar(
   //               const SnackBar(
@@ -901,7 +906,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   //         if (mounted) {
   //           setState(() {
   //             _sosCountdownActive = false;
-  //             _sosCountdown = 5;
+  //             _sosCountdown = 3;
   //           });
   //           ScaffoldMessenger.of(context).showSnackBar(
   //             const SnackBar(
@@ -916,7 +921,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
   //         if (mounted) {
   //           setState(() {
   //             _sosCountdownActive = false;
-  //             _sosCountdown = 5;
+  //             _sosCountdown = 3;
   //           });
   //           ScaffoldMessenger.of(context).showSnackBar(
   //             SnackBar(
@@ -939,7 +944,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       _sosTimer?.cancel();
       setState(() {
         _sosCountdownActive = false;
-        _sosCountdown = 5;
+        _sosCountdown = 3;
       });
       return;
     }
@@ -947,7 +952,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
     setState(() {
       emergencyLoad = true;
       _sosCountdownActive = true;
-      _sosCountdown = 5;
+      _sosCountdown = 3;
     });
 
     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -955,6 +960,14 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
 
       if (_sosCountdown <= 1) {
         timer.cancel();
+        // Reset the button the instant the countdown ends so it never appears
+        // frozen on "1" or "TRIGGERING..." while the alert is sent.
+        if (mounted) {
+          setState(() {
+            _sosCountdownActive = false;
+            _sosCountdown = 3;
+          });
+        }
         try {
           final profile = await ref.read(currentUserProfileProvider.future);
           if (profile == null) {
@@ -966,7 +979,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                 emergencyLoad = false;
 
                 _sosCountdownActive = false;
-                _sosCountdown = 5;
+                _sosCountdown = 3;
               });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -995,7 +1008,14 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
               emergencyLoad = false;
 
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
+              // Triggering SOS resolves the due check-in too, so the missed
+              // card must not stay behind the emergency card.
+              _acknowledgedDue = _localDue;
+              _localDue = null;
+              _graceTimer?.cancel();
+              _dismissedMissedId = missedCheckIn?['id'] as String?;
+              missedCheckIn = null;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -1004,40 +1024,60 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                 duration: Duration(seconds: 5),
               ),
             );
-            await Supabase.instance.client
-                .from('check_ins')
-                .update({'acknowledged': true})
-                .eq('user_id', profile.userId)
-                .eq('status_message', 'Missed check-in')
-                .eq('acknowledged', false);
-
-            final members = await Supabase.instance.client
-                .from('family_members')
-                .select('user_id')
-                .eq('family_id', profile.familyId);
-            _missedStream = streamMissedCheckIns(profile.userId);
-
-            for (final m in members) {
-              final targetUserId = m['user_id'];
-
-              if (targetUserId == profile.userId) continue;
-
-              try {
-                await Supabase.instance.client.functions.invoke(
-                  'push-router',
-                  body: {
-                    "target_user_id": targetUserId,
-                    "title": "Emergency Alert",
-                    "body": "${profile.fullName} triggered an emergency alert",
-                    "action": "emergency",
-                    "sound": "sos_sound",
-                  },
-                );
-              } catch (e) {
-                debugPrint("Push failed: $e");
-              }
-            }
           }
+          unawaited(() async {
+            try {
+              // No `.eq('acknowledged', false)` here: rows written without the
+              // flag carry NULL, which that filter never matches, so the missed
+              // card would never clear after SOS.
+              await Supabase.instance.client
+                  .from('check_ins')
+                  .update({'acknowledged': true})
+                  .eq('user_id', profile.userId)
+                  .inFilter('status_message', const [
+                    'Missed check-in',
+                    'Emergency escalation - repeated no-check-in alert',
+                  ]);
+
+              // Resolve the overdue schedule too, otherwise it stays due and
+              // the missed row is written again (re-opening the card).
+              await _resolveDueSchedules(profile.userId);
+
+              if (mounted) {
+                setState(() {
+                  _missedStream = streamMissedCheckIns(profile.userId);
+                });
+              }
+
+              final members = await Supabase.instance.client
+                  .from('family_members')
+                  .select('user_id')
+                  .eq('family_id', profile.familyId);
+
+              for (final m in members) {
+                final targetUserId = m['user_id'];
+
+                if (targetUserId == profile.userId) continue;
+
+                try {
+                  await Supabase.instance.client.functions.invoke(
+                    'push-router',
+                    body: {
+                      "target_user_id": targetUserId,
+                      "title": "Emergency Alert",
+                      "body": "${profile.fullName} triggered an emergency alert",
+                      "action": "emergency",
+                      "sound": "sos_sound",
+                    },
+                  );
+                } catch (e) {
+                  debugPrint("Push failed: $e");
+                }
+              }
+            } catch (e) {
+              debugPrint('Push background failed: $e');
+            }
+          }());
         } catch (e) {
           debugPrint('[SOS] triggerSiren failed: $e');
           if (mounted) {
@@ -1045,7 +1085,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
               emergencyLoad = false;
 
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -1098,12 +1138,14 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
 
     final members = await supabase
         .from('family_members')
-        .select('user_id')
+        .select('user_id, role')
         .eq('family_id', profile.familyId);
 
     for (final m in members) {
       final targetUserId = m['user_id'];
+      final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
       if (targetUserId == profile.userId) continue;
+      if (role != 'leader' && role != 'monitor') continue;
       try {
         await supabase.functions.invoke(
           'push-router',
@@ -1475,13 +1517,15 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
       // Send push
       final members = await Supabase.instance.client
           .from('family_members')
-          .select('user_id')
+          .select('user_id, role')
           .eq('family_id', profile.familyId);
 
       for (final m in members) {
         final targetUserId = m['user_id'];
+        final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
 
         if (targetUserId == profile.userId) continue;
+        if (role != 'leader' && role != 'monitor') continue;
 
         try {
           await Supabase.instance.client.functions.invoke(
@@ -1522,11 +1566,14 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
     };
 
     // rows are already newest first; if the latest row is a real check-in the
-    // missed state is resolved.
+    // missed state is resolved. An acknowledged missed row is resolved too:
+    // pressing I NEED HELP (SOS) acknowledges it without adding a check-in.
     List<Map<String, dynamic>> latestMissed(List<Map<String, dynamic>> rows) {
       if (rows.isEmpty) return <Map<String, dynamic>>[];
-      return missedStatuses.contains(rows.first['status_message'])
-          ? [rows.first]
+      final latest = rows.first;
+      if (latest['acknowledged'] == true) return <Map<String, dynamic>>[];
+      return missedStatuses.contains(latest['status_message'])
+          ? [latest]
           : <Map<String, dynamic>>[];
     }
 
@@ -1818,8 +1865,13 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                   builder: (context, snapshot) {
                                     final missed = snapshot.data ?? [];
                                     final locallyDue = _localDue != null;
+                                    final dismissed =
+                                        missed.isNotEmpty &&
+                                        missed.first['id'] ==
+                                            _dismissedMissedId;
 
-                                    if (missed.isEmpty && !locallyDue) {
+                                    if ((missed.isEmpty || dismissed) &&
+                                        !locallyDue) {
                                       missedCheckIn = null;
                                       return const SizedBox();
                                     }
@@ -2047,6 +2099,7 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                                 ),
 
                                 //const SizedBox(height: 10),
+                                const EmergencyAlarmCard(),
                                 const PendingActionsCard(),
 
                                 //     const SizedBox(height: 10),
@@ -2978,7 +3031,9 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
                           Flexible(
                             child: Text(
                               _sosCountdownActive
-                                  ? 'CANCEL ($_sosCountdown)'
+                                  ? (_sosCountdown > 0
+                                      ? 'CANCEL ($_sosCountdown)'
+                                      : 'TRIGGERING...')
                                   : 'EMERGENCY',
                               style: const TextStyle(
                                 fontWeight: FontWeight.bold,
@@ -3173,7 +3228,7 @@ class _NextCheckinCard extends ConsumerStatefulWidget {
 class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   bool isLoad = false;
   bool _sosCountdownActive = false;
-  int _sosCountdown = 5;
+  int _sosCountdown = 3;
   Timer? _sosTimer;
 
   // void _startSosCountdown() {
@@ -3181,14 +3236,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   //     _sosTimer?.cancel();
   //     setState(() {
   //       _sosCountdownActive = false;
-  //       _sosCountdown = 5;
+  //       _sosCountdown = 3;
   //     });
   //     return;
   //   }
   //
   //   setState(() {
   //     _sosCountdownActive = true;
-  //     _sosCountdown = 5;
+  //     _sosCountdown = 3;
   //   });
   //
   //   _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -3205,7 +3260,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   //           if (mounted) {
   //             setState(() {
   //               _sosCountdownActive = false;
-  //               _sosCountdown = 5;
+  //               _sosCountdown = 3;
   //             });
   //             ScaffoldMessenger.of(context).showSnackBar(
   //               const SnackBar(
@@ -3230,7 +3285,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   //         if (mounted) {
   //           setState(() {
   //             _sosCountdownActive = false;
-  //             _sosCountdown = 5;
+  //             _sosCountdown = 3;
   //           });
   //           ScaffoldMessenger.of(context).showSnackBar(
   //             const SnackBar(
@@ -3246,7 +3301,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   //         if (mounted) {
   //           setState(() {
   //             _sosCountdownActive = false;
-  //             _sosCountdown = 5;
+  //             _sosCountdown = 3;
   //           });
   //           ScaffoldMessenger.of(context).showSnackBar(
   //             SnackBar(
@@ -3269,7 +3324,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
       _sosTimer?.cancel();
       setState(() {
         _sosCountdownActive = false;
-        _sosCountdown = 5;
+        _sosCountdown = 3;
       });
       return;
     }
@@ -3277,7 +3332,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
     setState(() {
       isLoad = true;
       _sosCountdownActive = true;
-      _sosCountdown = 5;
+      _sosCountdown = 3;
     });
 
     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -3285,6 +3340,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 
       if (_sosCountdown <= 1) {
         timer.cancel();
+        // Reset the button the instant the countdown ends so it never appears
+        // frozen on "1" or "TRIGGERING..." while the alert is sent.
+        if (mounted) {
+          setState(() {
+            _sosCountdownActive = false;
+            _sosCountdown = 3;
+          });
+        }
         try {
           final profile = await ref.read(currentUserProfileProvider.future);
           if (profile == null) {
@@ -3296,7 +3359,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                 isLoad = false;
 
                 _sosCountdownActive = false;
-                _sosCountdown = 5;
+                _sosCountdown = 3;
               });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -3323,7 +3386,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
               isLoad = false;
 
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -3365,7 +3428,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
               isLoad = false;
 
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -3950,7 +4013,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 //
 // class _StudentDashboardState extends ConsumerState<StudentDashboard> {
 //   bool _sosCountdownActive = false;
-//   int _sosCountdown = 5;
+//   int _sosCountdown = 3;
 //   Timer? _sosTimer;
 //   Stream<List<Map<String, dynamic>>>? _safeZonesStream;
 //   Stream<List<Map<String, dynamic>>>? _activeMembersStream;
@@ -4049,14 +4112,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 //       _sosTimer?.cancel();
 //       setState(() {
 //         _sosCountdownActive = false;
-//         _sosCountdown = 5;
+//         _sosCountdown = 3;
 //       });
 //       return;
 //     }
 //
 //     setState(() {
 //       _sosCountdownActive = true;
-//       _sosCountdown = 5;
+//       _sosCountdown = 3;
 //     });
 //
 //     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -4073,7 +4136,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 //             if (mounted) {
 //               setState(() {
 //                 _sosCountdownActive = false;
-//                 _sosCountdown = 5;
+//                 _sosCountdown = 3;
 //               });
 //               ScaffoldMessenger.of(context).showSnackBar(
 //                 const SnackBar(
@@ -4098,7 +4161,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 //           if (mounted) {
 //             setState(() {
 //               _sosCountdownActive = false;
-//               _sosCountdown = 5;
+//               _sosCountdown = 3;
 //             });
 //             ScaffoldMessenger.of(context).showSnackBar(
 //               const SnackBar(
@@ -4113,7 +4176,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 //           if (mounted) {
 //             setState(() {
 //               _sosCountdownActive = false;
-//               _sosCountdown = 5;
+//               _sosCountdown = 3;
 //             });
 //             ScaffoldMessenger.of(context).showSnackBar(
 //               SnackBar(

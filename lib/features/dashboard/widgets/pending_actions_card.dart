@@ -452,12 +452,15 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
       // Notify family (same pattern as _logDose)
       final members = await supabase
           .from('family_members')
-          .select('user_id')
+          .select('user_id, role')
           .eq('family_id', profile.familyId);
 
       for (final m in members) {
         final targetUserId = m['user_id'];
+        final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
+        // Medication notifications only go to the leader and co-monitor.
         if (targetUserId == profile.userId) continue;
+        if (role != 'leader' && role != 'monitor') continue;
         try {
           await supabase.functions.invoke(
             'push-router',
@@ -570,13 +573,15 @@ class _PendingActionsCardState extends ConsumerState<PendingActionsCard> {
       // Send push
       final members = await Supabase.instance.client
           .from('family_members')
-          .select('user_id')
+          .select('user_id, role')
           .eq('family_id', profile.familyId);
 
       for (final m in members) {
         final targetUserId = m['user_id'];
-
+        final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
         if (targetUserId == profile.userId) continue;
+        // Medication notifications only go to the leader and co-monitor.
+        if (role != 'leader' && role != 'monitor') continue;
 
         try {
           await Supabase.instance.client.functions.invoke(
@@ -970,10 +975,13 @@ class _ActionItemConsumerState extends ConsumerState<_ActionItemConsumer> {
             .map((l) => l.scheduledAt!)
             .toList();
 
-        const slotTolerance = Duration(minutes: 2);
+        // Match a taken / not_taken log to its own slot only. Half the shortest
+        // gap between doses keeps a neighbouring slot from being treated as the
+        // answer (same rule as the reminder cron).
+        final slotTolerance = DoseSchedule.slotTolerance(med.scheduleTimes);
         // Old enough misses are left in history instead of nagging forever.
-        final oldestUnresolved = now.subtract(const Duration(days: 7));
-
+        final oldestUnresolved = now.subtract(const Duration(hours: 24));
+        //
         final missedDoses = medicationLogs.where((l) {
           if (l.status != 'missed' || l.scheduledAt == null) return false;
           final due = l.scheduledAt!;

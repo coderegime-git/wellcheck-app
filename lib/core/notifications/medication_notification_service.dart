@@ -10,6 +10,11 @@ class MedicationNotificationService {
       FlutterLocalNotificationsPlugin();
   static bool _initialized = false;
 
+  /// Medication reminder IDs are allocated from here upwards. The range is
+  /// kept clear of the hash-based IDs used by check-in/push notifications.
+  static const int _firstNotificationId = 1000;
+  static const int _notificationIdRange = 9000;
+
   /// Initialize the notification plugin. Call once at app start.
   static Future<void> initialize() async {
     if (kIsWeb) return;
@@ -81,7 +86,7 @@ class MedicationNotificationService {
     // Cancel all existing medication notifications
     await cancelAll();
 
-    int notifId = 1000;
+    int notifId = _firstNotificationId;
 
     for (final med in medications) {
       if (!med.isActive || med.scheduleTimes.isEmpty) continue;
@@ -173,5 +178,24 @@ class MedicationNotificationService {
   static Future<void> cancelAll() async {
     if (kIsWeb) return;
     await _plugin.cancelAll();
+  }
+
+  /// Cancel only the already-scheduled medication reminders.
+  /// Called on logout so the previous account's reminders stop firing.
+  static Future<void> cancelScheduledReminders() async {
+    if (kIsWeb) return;
+    try {
+      if (!_initialized) await initialize();
+      final pending = await _plugin.pendingNotificationRequests();
+      for (final request in pending) {
+        if (request.id >= _firstNotificationId &&
+            request.id < _firstNotificationId + _notificationIdRange) {
+          await _plugin.cancel(request.id);
+        }
+      }
+      debugPrint('[MedNotif] Cancelled medication reminders');
+    } catch (e) {
+      debugPrint('[MedNotif] cancelScheduledReminders failed: $e');
+    }
   }
 }

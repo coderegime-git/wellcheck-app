@@ -222,13 +222,15 @@ class _MedicationsSheetState extends ConsumerState<MedicationsSheet> {
       // Send push
       final members = await Supabase.instance.client
           .from('family_members')
-          .select('user_id')
+          .select('user_id, role')
           .eq('family_id', profile.familyId);
 
       for (final m in members) {
         final targetUserId = m['user_id'];
-
+        final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
         if (targetUserId == profile.userId) continue;
+        // Medication notifications only go to the leader and co-monitor.
+        if (role != 'leader' && role != 'monitor') continue;
 
         try {
           await Supabase.instance.client.functions.invoke(

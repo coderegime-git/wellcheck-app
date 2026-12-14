@@ -934,7 +934,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   bool _showCheckinPopup = false;
   bool isLoad = false;
   bool _sosCountdownActive = false;
-  int _sosCountdown = 5;
+  int _sosCountdown = 3;
   Timer? _sosTimer;
 
   void _startSosCountdown() {
@@ -942,14 +942,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
       _sosTimer?.cancel();
       setState(() {
         _sosCountdownActive = false;
-        _sosCountdown = 5;
+        _sosCountdown = 3;
       });
       return;
     }
 
     setState(() {
       _sosCountdownActive = true;
-      _sosCountdown = 5;
+      _sosCountdown = 3;
     });
 
     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -957,6 +957,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 
       if (_sosCountdown <= 1) {
         timer.cancel();
+        // Reset the button the instant the countdown ends so it never appears
+        // frozen on "1" or "TRIGGERING..." while the alert is sent.
+        if (mounted) {
+          setState(() {
+            _sosCountdownActive = false;
+            _sosCountdown = 3;
+          });
+        }
         try {
           final profile = await ref.read(currentUserProfileProvider.future);
           if (profile == null) {
@@ -966,7 +974,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
             if (mounted) {
               setState(() {
                 _sosCountdownActive = false;
-                _sosCountdown = 5;
+                _sosCountdown = 3;
               });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -991,7 +999,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
           if (mounted) {
             setState(() {
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -1031,7 +1039,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
           if (mounted) {
             setState(() {
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(

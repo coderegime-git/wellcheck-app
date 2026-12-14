@@ -30,6 +30,7 @@ import 'package:well_check_v3/features/safety/widgets/global_alert_overlay.dart'
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/notifications/global_notification_wrapper.dart';
 import 'package:well_check_v3/features/safety/services/pulse_service.dart';
+import 'package:well_check_v3/core/navigation/no_network_gate.dart';
 import 'package:well_check_v3/services/connectivity_services.dart';
 import 'package:well_check_v3/services/dose_notification_service.dart';
 import 'package:well_check_v3/services/driving_detection_motion.dart';
@@ -685,35 +686,37 @@ class _WellCheckAppState extends ConsumerState<WellCheckApp> {
         routerConfig: router,
         debugShowCheckedModeBanner: false,
         builder: (context, child) {
-          return GlobalAlertOverlay(
-            child: Stack(
-              children: [
-                // Shown only while the router is still resolving the redirect
-                // const ColoredBox(
-                //   color: Colors.white,
-                //   child: Center(
-                //     child: Column(
-                //       mainAxisSize: MainAxisSize.min,
-                //       children: [
-                //         // Image.asset('assets/images/logo.png', width: 120),
-                //         // SizedBox(height: 24),
-                //         // CircularProgressIndicator(
-                //         //     color: ShieldColors.activeTeal),
-                //       ],
-                //     ),
-                //   ),
-                // ),
-                ColoredBox(
-                  color: Colors.white,
-                  child: Center(
-                    child: Image.asset(
-                      'assets/logo_splash_android12.png',
-                      width: 150,
+          return NoNetworkGate(
+            child: GlobalAlertOverlay(
+              child: Stack(
+                children: [
+                  // Shown only while the router is still resolving the redirect
+                  // const ColoredBox(
+                  //   color: Colors.white,
+                  //   child: Center(
+                  //     child: Column(
+                  //       mainAxisSize: MainAxisSize.min,
+                  //       children: [
+                  //         // Image.asset('assets/images/logo.png', width: 120),
+                  //         // SizedBox(height: 24),
+                  //         // CircularProgressIndicator(
+                  //         //     color: ShieldColors.activeTeal),
+                  //       ],
+                  //     ),
+                  //   ),
+                  // ),
+                  ColoredBox(
+                    color: Colors.white,
+                    child: Center(
+                      child: Image.asset(
+                        'assets/logo_splash_android12.png',
+                        width: 150,
+                      ),
                     ),
                   ),
-                ),
-                if (child != null) child,
-              ],
+                  if (child != null) child,
+                ],
+              ),
             ),
           );
         },

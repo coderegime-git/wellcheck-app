@@ -23,6 +23,7 @@ import 'package:well_check_v3/features/messaging/family_chat_screen.dart';
 import 'package:well_check_v3/features/profile/profile_settings_view.dart';
 import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 import 'package:well_check_v3/features/dashboard/widgets/pending_actions_card.dart';
+import 'package:well_check_v3/features/safety/widgets/emergency_alarm_card.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/data/medication_provider.dart';
@@ -53,7 +54,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   bool _isCheckingIn = false;
   bool imOkayLoad = false;
   bool _sosCountdownActive = false;
-  int _sosCountdown = 5;
+  int _sosCountdown = 3;
   Timer? _sosTimer;
   bool _loadedMissedCheckin = false;
   bool load = true;
@@ -75,6 +76,10 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   final Set<String> _loggingMedicationIds = <String>{};
   bool _isLoggingMed(String medId) => _loggingMedicationIds.contains(medId);
   Map<String, dynamic>? missedCheckIn;
+  // The missed row the user just resolved with I NEED HELP. Hiding it locally
+  // clears the card the moment SOS fires instead of waiting for the round trip
+  // that acknowledges the row and refreshes the stream.
+  String? _dismissedMissedId;
   final notesController = TextEditingController();
   final notesFocus = FocusNode();
   late Stream<List<Map<String, dynamic>>> _missedStream;
@@ -378,11 +383,14 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
     };
 
     // rows are already newest first; if the latest row is a real check-in the
-    // missed state is resolved.
+    // missed state is resolved. An acknowledged missed row is resolved too:
+    // pressing I NEED HELP (SOS) acknowledges it without adding a check-in.
     List<Map<String, dynamic>> latestMissed(List<Map<String, dynamic>> rows) {
       if (rows.isEmpty) return <Map<String, dynamic>>[];
-      return missedStatuses.contains(rows.first['status_message'])
-          ? [rows.first]
+      final latest = rows.first;
+      if (latest['acknowledged'] == true) return <Map<String, dynamic>>[];
+      return missedStatuses.contains(latest['status_message'])
+          ? [latest]
           : <Map<String, dynamic>>[];
     }
 
@@ -443,12 +451,14 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
 
     final members = await supabase
         .from('family_members')
-        .select('user_id')
+        .select('user_id, role')
         .eq('family_id', profile.familyId);
 
     for (final m in members) {
       final targetUserId = m['user_id'];
+      final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
       if (targetUserId == profile.userId) continue;
+      if (role != 'leader' && role != 'monitor') continue;
       try {
         await supabase.functions.invoke(
           'push-router',
@@ -562,13 +572,15 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       // Send push
       final members = await Supabase.instance.client
           .from('family_members')
-          .select('user_id')
+          .select('user_id, role')
           .eq('family_id', profile.familyId);
 
       for (final m in members) {
         final targetUserId = m['user_id'];
+        final role = (m['role'] as String?)?.toLowerCase().trim() ?? '';
 
         if (targetUserId == profile.userId) continue;
+        if (role != 'leader' && role != 'monitor') continue;
 
         try {
           await Supabase.instance.client.functions.invoke(
@@ -1041,14 +1053,14 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       _sosTimer?.cancel();
       setState(() {
         _sosCountdownActive = false;
-        _sosCountdown = 5;
+        _sosCountdown = 3;
       });
       return;
     }
 
     setState(() {
       _sosCountdownActive = true;
-      _sosCountdown = 5;
+      _sosCountdown = 3;
     });
 
     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -1057,6 +1069,14 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
 
       if (_sosCountdown <= 1) {
         timer.cancel();
+        // Reset the button the instant the countdown ends so it never appears
+        // frozen on "1" or "TRIGGERING..." while the alert is sent.
+        if (mounted) {
+          setState(() {
+            _sosCountdownActive = false;
+            _sosCountdown = 3;
+          });
+        }
         try {
           final profile = await ref.read(currentUserProfileProvider.future);
           if (profile == null) {
@@ -1066,7 +1086,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
             if (mounted) {
               setState(() {
                 _sosCountdownActive = false;
-                _sosCountdown = 5;
+                _sosCountdown = 3;
               });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -1093,7 +1113,14 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
           if (mounted) {
             setState(() {
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
+              // Triggering SOS resolves the due check-in too, so the missed
+              // card must not stay behind the emergency card.
+              _acknowledgedDue = _localDue;
+              _localDue = null;
+              _graceTimer?.cancel();
+              _dismissedMissedId = missedCheckIn?['id'] as String?;
+              missedCheckIn = null;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -1104,44 +1131,65 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
             );
           }
 
-          await Supabase.instance.client
-              .from('check_ins')
-              .update({'acknowledged': true})
-              .eq('user_id', profile.userId)
-              .eq('status_message', 'Missed check-in')
-              .eq('acknowledged', false);
-          final members = await Supabase.instance.client
-              .from('family_members')
-              .select('user_id')
-              .eq('family_id', profile.familyId);
-          _missedStream = streamMissedCheckIns(profile.userId);
-
-          for (final m in members) {
-            final targetUserId = m['user_id'];
-
-            if (targetUserId == profile.userId) continue;
-
+          unawaited(() async {
             try {
-              await Supabase.instance.client.functions.invoke(
-                'push-router',
-                body: {
-                  "target_user_id": targetUserId,
-                  "title": "Emergency Alert",
-                  "body": "${profile.fullName} triggered an emergency alert",
-                  "action": "emergency",
-                  "sound": "sos_sound",
-                },
-              );
+              // No `.eq('acknowledged', false)` here: rows written without the
+              // flag carry NULL, which that filter never matches, so the missed
+              // card would never clear after SOS.
+              await Supabase.instance.client
+                  .from('check_ins')
+                  .update({'acknowledged': true})
+                  .eq('user_id', profile.userId)
+                  .inFilter('status_message', const [
+                    'Missed check-in',
+                    'Emergency escalation - repeated no-check-in alert',
+                  ]);
+
+              // Resolve the overdue schedule too, otherwise it stays due and
+              // the missed row is written again (re-opening the card).
+              await _resolveDueSchedules(profile.userId);
+
+              if (mounted) {
+                setState(() {
+                  _missedStream = streamMissedCheckIns(profile.userId);
+                });
+              }
+
+              final members = await Supabase.instance.client
+                  .from('family_members')
+                  .select('user_id')
+                  .eq('family_id', profile.familyId);
+
+              for (final m in members) {
+                final targetUserId = m['user_id'];
+
+                if (targetUserId == profile.userId) continue;
+
+                try {
+                  await Supabase.instance.client.functions.invoke(
+                    'push-router',
+                    body: {
+                      "target_user_id": targetUserId,
+                      "title": "Emergency Alert",
+                      "body": "${profile.fullName} triggered an emergency alert",
+                      "action": "emergency",
+                      "sound": "sos_sound",
+                    },
+                  );
+                } catch (e) {
+                  debugPrint("Push failed: $e");
+                }
+              }
             } catch (e) {
-              debugPrint("Push failed: $e");
+              debugPrint('Push background failed: $e');
             }
-          }
+          }());
         } catch (e) {
           debugPrint('[SOS] triggerSiren failed: $e');
           if (mounted) {
             setState(() {
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -1649,15 +1697,49 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   }
 
   Future<void> _emergencyPressed() async {
+    final familyId = missedCheckIn!['family_id'];
     await ref
         .read(safetyRepositoryProvider)
         .triggerSiren(
-          missedCheckIn!['family_id'],
+          familyId,
           notesController.text.trim().isEmpty
               ? 'Emergency reported after missed check-in'
               : notesController.text.trim(),
+          source: 'missed_checkin',
         );
 
+    // Same instant alert as the EMERGENCY button, so the family hears about it
+    // now instead of on the next cron run.
+    try {
+      final profile = await ref.read(currentUserProfileProvider.future);
+      final members = await Supabase.instance.client
+          .from('family_members')
+          .select('user_id')
+          .eq('family_id', familyId);
+      for (final m in members) {
+        final targetUserId = m['user_id'];
+        if (targetUserId == profile?.userId) continue;
+        try {
+          await Supabase.instance.client.functions.invoke(
+            'push-router',
+            body: {
+              "target_user_id": targetUserId,
+              "title": "Emergency Alert",
+              "body":
+                  "${profile?.fullName ?? 'A family member'} triggered an emergency alert",
+              "action": "emergency",
+              "sound": "sos_sound",
+            },
+          );
+        } catch (e) {
+          debugPrint("Push failed: $e");
+        }
+      }
+    } catch (e) {
+      debugPrint('[SOS] immediate push failed: $e');
+    }
+
+    if (!mounted) return;
     setState(() {
       missedCheckIn = null;
     });
@@ -1829,8 +1911,12 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                                 builder: (context, snapshot) {
                                   final missed = snapshot.data ?? [];
                                   final locallyDue = _localDue != null;
+                                  final dismissed =
+                                      missed.isNotEmpty &&
+                                      missed.first['id'] == _dismissedMissedId;
 
-                                  if (missed.isEmpty && !locallyDue) {
+                                  if ((missed.isEmpty || dismissed) &&
+                                      !locallyDue) {
                                     missedCheckIn = null;
                                     return const SizedBox();
                                   }
@@ -2024,6 +2110,10 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
 
                               //  if (missedCheckIn != null)
                               const SizedBox(height: 24),
+                              const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 24.0),
+                                child: EmergencyAlarmCard(),
+                              ),
                               const Padding(
                                 padding: EdgeInsets.symmetric(horizontal: 24.0),
                                 child: PendingActionsCard(),
@@ -3346,7 +3436,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                           Flexible(
                             child: Text(
                               _sosCountdownActive
-                                  ? 'CANCEL ($_sosCountdown)'
+                                                                     ? (_sosCountdown > 0
+                                       ? 'CANCEL ($_sosCountdown)'
+                                       : 'TRIGGERING...')
                                   : 'EMERGENCY',
                               style: const TextStyle(
                                 fontWeight: FontWeight.bold,
@@ -3497,7 +3589,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
   bool _showCheckinPopup = false;
   bool isLoad = false;
   bool _sosCountdownActive = false;
-  int _sosCountdown = 5;
+  int _sosCountdown = 3;
   Timer? _sosTimer;
 
   void _startSosCountdown() {
@@ -3505,14 +3597,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
       _sosTimer?.cancel();
       setState(() {
         _sosCountdownActive = false;
-        _sosCountdown = 5;
+        _sosCountdown = 3;
       });
       return;
     }
 
     setState(() {
       _sosCountdownActive = true;
-      _sosCountdown = 5;
+      _sosCountdown = 3;
     });
 
     _sosTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
@@ -3520,6 +3612,14 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 
       if (_sosCountdown <= 1) {
         timer.cancel();
+        // Reset the button the instant the countdown ends so it never appears
+        // frozen on "1" or "TRIGGERING..." while the alert is sent.
+        if (mounted) {
+          setState(() {
+            _sosCountdownActive = false;
+            _sosCountdown = 3;
+          });
+        }
         try {
           final profile = await ref.read(currentUserProfileProvider.future);
           if (profile == null) {
@@ -3529,7 +3629,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
             if (mounted) {
               setState(() {
                 _sosCountdownActive = false;
-                _sosCountdown = 5;
+                _sosCountdown = 3;
               });
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -3554,7 +3654,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
           if (mounted) {
             setState(() {
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -3564,37 +3664,43 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
               ),
             );
           }
-          final members = await Supabase.instance.client
-              .from('family_members')
-              .select('user_id')
-              .eq('family_id', profile.familyId);
-
-          for (final m in members) {
-            final targetUserId = m['user_id'];
-
-            if (targetUserId == profile.userId) continue;
-
+          unawaited(() async {
             try {
-              await Supabase.instance.client.functions.invoke(
-                'push-router',
-                body: {
-                  "target_user_id": targetUserId,
-                  "title": "Emergency Alert",
-                  "body": "${profile.fullName} triggered an emergency alert",
-                  "action": "emergency",
-                  "sound": "sos_sound",
-                },
-              );
+              final members = await Supabase.instance.client
+                  .from('family_members')
+                  .select('user_id')
+                  .eq('family_id', profile.familyId);
+
+              for (final m in members) {
+                final targetUserId = m['user_id'];
+
+                if (targetUserId == profile.userId) continue;
+
+                try {
+                  await Supabase.instance.client.functions.invoke(
+                    'push-router',
+                    body: {
+                      "target_user_id": targetUserId,
+                      "title": "Emergency Alert",
+                      "body": "${profile.fullName} triggered an emergency alert",
+                      "action": "emergency",
+                      "sound": "sos_sound",
+                    },
+                  );
+                } catch (e) {
+                  debugPrint("Push failed: $e");
+                }
+              }
             } catch (e) {
-              debugPrint("Push failed: $e");
+              debugPrint('Push background failed: $e');
             }
-          }
+          }());
         } catch (e) {
           debugPrint('[SOS] triggerSiren failed: $e');
           if (mounted) {
             setState(() {
               _sosCountdownActive = false;
-              _sosCountdown = 5;
+              _sosCountdown = 3;
             });
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(

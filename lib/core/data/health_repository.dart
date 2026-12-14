@@ -81,6 +81,64 @@ class HealthRepository {
   ];
 
   // ─────────────────────────────────────────────
+  // 2a. Sign-up bootstrap (any role, no user action)
+  // ─────────────────────────────────────────────
+
+  /// Runs once right after a new member finishes sign-up.
+  ///
+  /// Writes the member's first presence row — the row the dashboards turn into
+  /// the battery chip and the Active/Offline state — and, when Health access
+  /// was already granted, syncs the latest vitals so heart rate is populated
+  /// too. Never throws and never shows UI, so it can't block or break sign-up.
+  Future<void> syncAfterSignup({
+    required String userId,
+    required String familyId,
+    required String userName,
+  }) async {
+    int batteryLevel = 100;
+    try {
+      batteryLevel = await Battery().batteryLevel;
+    } catch (e) {
+      debugPrint('Signup sync: battery unavailable, using default: $e');
+    }
+
+    // Vitals (heart rate). Only touches Health when it was already granted —
+    // otherwise syncVitals would just come back empty and print a permission
+    // dialog path we don't want during sign-up.
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('priv_heartbeat') ?? false) {
+        await syncVitals(
+          userId: userId,
+          familyId: familyId,
+          userName: userName,
+        );
+      }
+    } catch (e) {
+      debugPrint('Signup sync: vitals failed (non-critical): $e');
+    }
+
+    // Presence row: gives the card a battery value and an Active state
+    // immediately, even before the first check-in or background pulse.
+    try {
+      await logWellEvent(_client, {
+        'user_id': userId,
+        'family_id': familyId,
+        'user_name': userName,
+        'event_type': 'heartbeat',
+        'title': 'Joined the Shield',
+        'description': userName.trim().isEmpty
+            ? 'A new member joined the shield.'
+            : '${userName.trim()} joined the shield.',
+        'battery_level': batteryLevel,
+        'metadata': {'kind': 'signup_sync'},
+      });
+    } catch (e) {
+      debugPrint('Signup sync: presence row failed (non-critical): $e');
+    }
+  }
+
+  // ─────────────────────────────────────────────
   // 2. Fetch and Sync Vitals — returns SyncResult
   // ─────────────────────────────────────────────
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:battery_plus/battery_plus.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:intl/intl.dart';
@@ -6,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../main.dart';
+import 'emergency_alarm_repository.dart';
 import 'resilient_stream.dart';
 
 part 'safety_repository.g.dart';
@@ -42,7 +45,7 @@ class SafetyRepository {
     print(familyId);
     print("typetype");
     if (type == "heartbeat" && !heartRateEnabled) return;
-    if (type == "heartbeat") return;
+    //if (type == "heartbeat") return;
     print(safeZoneName);
     if (type != 'check_in') {
       await logWellEvent(_supabase, {
@@ -166,25 +169,38 @@ class SafetyRepository {
   }
 
   // Trigger highest-level alarm state
-  Future<void> triggerSiren(String familyId, String reason) async {
+  /// [source] is `sos` for the EMERGENCY button and `missed_checkin` when the
+  /// button is pressed instead of "I am okay" on a missed check-in.
+  Future<void> triggerSiren(
+    String familyId,
+    String reason, {
+    String source = 'sos',
+  }) async {
     final userId = _supabase.auth.currentUser?.id;
     if (userId == null)
       throw Exception('User not logged in — cannot trigger SOS');
-    if (userId == null) return;
-    final profileRes = await Supabase.instance.client
+    // Kick off the profile lookup and battery read in parallel so they share a
+    // single round trip instead of running back to back.
+    final profileFuture = Supabase.instance.client
         .from('profiles')
         .select('full_name')
         .eq('id', userId)
         .single();
+    final batteryFuture = () async {
+      try {
+        return await Battery().batteryLevel;
+      } catch (e) {
+        debugPrint(
+          'Battery info not available over isolate, using default: $e',
+        );
+        return 100; // Safe default for simulators and background iOS policies
+      }
+    }();
+
+    final profileRes = await profileFuture;
     final fullName = profileRes['full_name'];
-    int batteryLevel =
-        100; // Safe default for simulators and aggressive background iOS policies
-    try {
-      final battery = Battery();
-      batteryLevel = await battery.batteryLevel;
-    } catch (e) {
-      debugPrint('Battery info not available over isolate, using default: $e');
-    }
+    final batteryLevel = await batteryFuture;
+
     await logWellEvent(_supabase, {
       'user_id': userId,
       'family_id': familyId,
@@ -195,6 +211,18 @@ class SafetyRepository {
       'metadata': {'reason': reason, 'status': 'active'},
       'battery_level': batteryLevel,
     });
+
+    // Open the repeating alarm in the background. Until the triggerer taps
+    // "I AM OKAY", the emergency-alarm-cron function re-alerts every family
+    // member each minute — that keeps their phones ringing even when the app is
+    // closed. We deliberately do NOT await this: the edge function can take a
+    // cold-start second or two, and the caller (the SOS button) must return
+    // immediately. startAlarm already swallows its own errors.
+    unawaited(
+      EmergencyAlarmRepository(
+        _supabase,
+      ).startAlarm(familyId: familyId, source: source, message: reason),
+    );
   }
 
   // Stream recent events for the family (live updates)
@@ -404,7 +432,9 @@ class SafetyRepository {
     }
   }
 
-  // Stream latest vitals for a specific member
+  // Stream latest vitals for a specific member.
+  // The window is per-user across *all* vital types, so keep it wide enough
+  // that frequent rows (steps, HRV) never push the newest heart rate out of it.
   Stream<List<Map<String, dynamic>>> streamMemberVitals(String userId) {
     return _supabase
         .from('health_vitals')

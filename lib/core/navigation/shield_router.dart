@@ -38,6 +38,7 @@ import '../../features/auth/wellcheck_paywall_screen.dart';
 import '../../features/safety/services/pulse_service.dart';
 import '../../features/safety/services/purchase_services.dart';
 import '../../services/connectivity_services.dart';
+import '../notifications/medication_notification_service.dart';
 import '../notifications/push_notification_service.dart';
 import '../security/biometric_screen.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
@@ -599,6 +600,9 @@ class _AuthNotifier extends ChangeNotifier {
             PurchasesService.instance.identifyUser(session.user.id);
           }
         }
+      }
+      if (event == AuthChangeEvent.signedOut) {
+        MedicationNotificationService.cancelScheduledReminders();
       }
       // ✅ No signedOut handling — logout is manual navigation only
       notifyListeners();

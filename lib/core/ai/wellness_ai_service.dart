@@ -65,7 +65,7 @@ class WellnessAiService {
     ];
 
     _model = gemini.GenerativeModel(
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       apiKey: apiKey,
       tools: tools,
       systemInstruction: gemini.Content.system(

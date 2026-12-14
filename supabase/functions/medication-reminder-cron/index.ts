@@ -41,11 +41,9 @@ const PRE_DOSE_MARK_WINDOW_MS = 60 * 1000;
 // against overlapping/duplicate cron runs in the same minute).
 const PRE_DOSE_DEDUPE_MS = 3 * 60 * 1000;
 
-// How far back an unresolved missed dose keeps nagging. A dose missed on an
-// earlier day must keep alerting until it is logged (the dashboard still lists it
-// as pending), not only on the day it was scheduled. Bounded so ancient history
-// cannot nag forever.
-const MISSED_NAG_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+// How far back an unresolved missed dose keeps nagging. After 24 hours a missed
+// dose is no longer actionable, so nagging stops at that point.
+const MISSED_NAG_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 // Max repeat alerts per cron run (protects the rate limit)
 const MAX_REPEATS_PER_RUN = 155;
 
@@ -68,8 +66,8 @@ const SLOT_MATCH_MS = 15 * 60 * 1000;
 const MAX_SLOTS_PER_MED_PER_RUN = 10;
 
 // Overdue slots older than this are advanced silently (no missed row, no push) so a
-// long cron outage cannot flood the family with alerts for ancient doses.
-const STALE_SLOT_MS = 12 * 60 * 60 * 1000;
+// dose missed more than 24 hours ago is never logged as missed.
+const STALE_SLOT_MS = 24 * 60 * 60 * 1000;
 
 // Timezone used for schedule_times wall-clock math and for alert formatting when
 // the medication row does not carry its own timezone.

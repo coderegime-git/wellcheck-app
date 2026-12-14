@@ -25,6 +25,7 @@ import 'package:well_check_v3/services/referral_service.dart';
 import '../../core/data/health_repository.dart';
 import '../../core/data/subscription_provider.dart';
 import '../../core/navigation/shield_router.dart';
+import '../../core/notifications/medication_notification_service.dart';
 import '../../core/notifications/push_notification_service.dart';
 import '../../main.dart';
 import '../safety/services/purchase_services.dart';
@@ -295,6 +296,7 @@ class _ProfileSettingsViewState extends ConsumerState<ProfileSettingsView> {
   Future<void> _logout() async {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     await ReferralService.instance.clearReferralCode();
+    MedicationNotificationService.cancelScheduledReminders();
 
     setState(() {
       _isLoggingOut = true;
@@ -681,6 +683,7 @@ class _ProfileSettingsViewState extends ConsumerState<ProfileSettingsView> {
   Future<void> deleteAccount() async {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     await ReferralService.instance.clearReferralCode();
+    MedicationNotificationService.cancelScheduledReminders();
 
     try {
       final user = Supabase.instance.client.auth.currentUser;
