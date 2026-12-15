@@ -21,6 +21,7 @@ import 'package:well_check_v3/features/auth/role_selection_screen.dart';
 import 'package:well_check_v3/features/auth/role_selection_screen.dart';
 import 'package:well_check_v3/features/auth/join_with_code_screen.dart';
 import 'package:well_check_v3/features/auth/profile_setup_screen.dart';
+import 'package:well_check_v3/features/auth/contact_verification_screen.dart';
 import 'package:well_check_v3/features/dashboard/leader_dashboard.dart';
 import 'package:well_check_v3/features/dashboard/monitor_dashboard.dart';
 import 'package:well_check_v3/features/dashboard/senior_hud_screen.dart';
@@ -174,12 +175,19 @@ GoRouter shieldRouter(Ref ref) {
           state.matchedLocation == '/register';
 
       final isOnOtp = state.matchedLocation.startsWith('/otp');
+      final isOnVerifyContact = state.matchedLocation.startsWith(
+        '/verify-contact',
+      );
       final isOnPaywall = state.matchedLocation == '/paywall';
 
       if (isOnOtp) return null;
 
       if (!isLoggedIn && !isOnAuthPage) return '/';
       //  if (!isLoggedIn && !isOnAuthPage) return '/splash';
+
+      // Never bounce the user out of the verification step (e.g. to paywall)
+      // while they are linking the missing phone/email to their account.
+      if (isOnVerifyContact) return null;
 
       if (isLoggedIn && isOnAuthPage) return '/dashboard';
 
@@ -338,11 +346,24 @@ GoRouter shieldRouter(Ref ref) {
         builder: (context, state) => const RegistrationScreen(),
       ),
       GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      // GoRoute(
+      //   path: '/otp',
+      //   builder: (context, state) {
+      //     final email = state.uri.queryParameters['email'] ?? '';
+      //     return OTPVerificationScreen(email: email);
+      //   },
+      // ),
       GoRoute(
         path: '/otp',
         builder: (context, state) {
-          final email = state.uri.queryParameters['email'] ?? '';
-          return OTPVerificationScreen(email: email);
+          final q = state.uri.queryParameters;
+          final method = q['method'] == 'sms' ? OtpMethod.sms : OtpMethod.email;
+          return OTPVerificationScreen(
+            method: method,
+            email: q['email'] ?? '',
+            phone: q['phone'] ?? '',
+            dialCode: q['dial'] ?? '',
+          );
         },
       ),
       GoRoute(
@@ -361,6 +382,24 @@ GoRouter shieldRouter(Ref ref) {
       GoRoute(
         path: '/profile-setup',
         builder: (context, state) => const ProfileSetupScreen(),
+      ),
+      GoRoute(
+        path: '/verify-contact',
+        builder: (context, state) {
+          final q = state.uri.queryParameters;
+          final type = q['type'] == 'email'
+              ? ContactVerificationType.email
+              : ContactVerificationType.phone;
+          return ContactVerificationScreen(
+            // type: type,
+            // nextPath: q['next'] ?? '/dashboard',
+            type: type,
+            nextPath: state.uri.queryParameters['next'] ?? '/dashboard',
+            initialPhone: state.uri.queryParameters['phone'],
+            initialDialCode: state.uri.queryParameters['dial'],
+            initialCountryCode: state.uri.queryParameters['country'],
+          );
+        },
       ),
       GoRoute(
         path: '/safe-zone-config',

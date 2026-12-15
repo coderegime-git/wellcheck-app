@@ -258,6 +258,8 @@ class SafetyRepository {
       final activeList = list
           .where((item) => item['status'] == 'active')
           .toList();
+      print(activeList.length);
+      print("activeList");
       if (activeList.isEmpty) {
         yield [];
         continue;

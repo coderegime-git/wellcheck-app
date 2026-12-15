@@ -39,6 +39,9 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
   List<TimeOfDay> _scheduleTimes = [const TimeOfDay(hour: 8, minute: 0)];
   List<int> _selectedDays = []; // 0=Sun..6=Sat
 
+  // How often a missed dose keeps alerting the person taking it.
+  String _reminderMode = 'continuous';
+
   static const _recurrenceOptions = [
     ('daily', 'Daily'),
     ('every_other_day', 'Every Other Day'),
@@ -66,6 +69,7 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
       _endDate = med.endDate;
       _isOngoing = med.endDate == null;
       _selectedDays = List<int>.from(med.daysOfWeek ?? []);
+      _reminderMode = med.reminderMode;
       _scheduleTimes = med.scheduleTimes.map((s) {
         final parts = s.split(':');
         return TimeOfDay(
@@ -443,6 +447,7 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
               'recurrence': _recurrence,
               'days_of_week': _selectedDays,
               'is_active': true,
+              'reminder_mode': _reminderMode,
               'timezone': await DeviceTimezone.identifier(),
               // Keep the next-dose pointer when the timetable did not change.
               if (!keepPointer) ...{
@@ -484,6 +489,7 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
               'recurrence': _recurrence,
               'days_of_week': _selectedDays,
               'is_active': true,
+              'reminder_mode': _reminderMode,
               'scheduled_at': utcDateTime?.toIso8601String(),
               'timezone': await DeviceTimezone.identifier(),
               'reminder_sent': false,
@@ -821,6 +827,28 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
                     ),
                 ],
 
+                const SizedBox(height: 20),
+
+                // ── REMINDER CADENCE ──
+                if (_recurrence != 'as_needed') ...[
+                  _sectionLabel('Reminder Frequency'),
+                  _reminderModeOption(
+                    value: 'continuous',
+                    title: 'Continuous',
+                    description:
+                        'Keeps reminding every few minutes until the dose is logged. Best for an elderly or unwell person at home.',
+                    icon: Icons.notifications_active,
+                  ),
+                  const SizedBox(height: 8),
+                  _reminderModeOption(
+                    value: 'intermittent',
+                    title: 'Intermittent (every 30 minutes)',
+                    description:
+                        'Reminds once, then repeats every 30 minutes until logged. Best for an active teen or adult who is out.',
+                    icon: Icons.snooze,
+                  ),
+                ],
+
                 const SizedBox(height: 16),
 
                 // Date range
@@ -931,6 +959,71 @@ class _AddMedicationSheetState extends ConsumerState<AddMedicationSheet> {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _reminderModeOption({
+    required String value,
+    required String title,
+    required String description,
+    required IconData icon,
+  }) {
+    final selected = _reminderMode == value;
+    return InkWell(
+      onTap: () => setState(() => _reminderMode = value),
+      borderRadius: ShieldDesign.roundedTwelve,
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: selected ? ShieldColors.softMint : Colors.transparent,
+          border: Border.all(
+            color: selected ? ShieldColors.activeTeal : Colors.grey.shade300,
+            width: selected ? 1.5 : 1,
+          ),
+          borderRadius: ShieldDesign.roundedTwelve,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              icon,
+              size: 20,
+              color: selected ? ShieldColors.activeTeal : Colors.grey,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                      color: selected
+                          ? ShieldColors.activeTeal
+                          : ShieldColors.textBody,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    description,
+                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Icon(
+              selected
+                  ? Icons.radio_button_checked
+                  : Icons.radio_button_unchecked,
+              size: 20,
+              color: selected ? ShieldColors.activeTeal : Colors.grey.shade400,
+            ),
+          ],
         ),
       ),
     );

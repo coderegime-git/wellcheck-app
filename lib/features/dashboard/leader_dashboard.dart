@@ -35,6 +35,7 @@ import '../../core/data/health_repository.dart';
 import '../../core/navigation/shield_router.dart';
 import '../../core/notifications/push_notification_service.dart';
 import '../../services/referral_service.dart';
+import '../auth/phone_verification_prompt.dart';
 import '../command_center/check_in_sheet.dart';
 import '../command_center/medications_sheet.dart';
 import '../safety/services/location_service.dart';
@@ -104,6 +105,10 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
   void initState() {
     super.initState();
     initializeFCM();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) askForPhoneVerification(context, ref);
+      //
+    });
   }
 
   Future<void> onBoardingDialog() {

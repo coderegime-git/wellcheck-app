@@ -13,6 +13,7 @@ import 'package:well_check_v3/core/data/auth_repository.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/navigation/shield_router.dart';
 import 'package:well_check_v3/features/auth/login_screen.dart';
+import 'package:well_check_v3/features/auth/registration_screen.dart';
 
 import '../../core/data/stitch_queue.dart';
 import '../../main.dart';
@@ -21,8 +22,17 @@ import '../safety/services/purchase_services.dart';
 
 class OTPVerificationScreen extends ConsumerStatefulWidget {
   final String email;
+  final String phone;
+  final String dialCode;
+  final OtpMethod method;
 
-  const OTPVerificationScreen({super.key, required this.email});
+  const OTPVerificationScreen({
+    super.key,
+    this.email = '',
+    this.phone = '',
+    this.dialCode = '',
+    this.method = OtpMethod.email,
+  });
 
   @override
   ConsumerState<OTPVerificationScreen> createState() =>
@@ -34,6 +44,22 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
   bool _isLoading = false;
   final focusNode = FocusNode();
   final secureStorage = FlutterSecureStorage();
+
+  int get _pinLength => 8;
+
+  bool get _isSms => widget.method == OtpMethod.sms;
+
+  String get _maskedTarget {
+    if (!_isSms) return widget.email;
+    final p = widget.phone;
+    final national = p.startsWith(widget.dialCode)
+        ? p.substring(widget.dialCode.length)
+        : p;
+    final tail = national.length > 4
+        ? national.substring(national.length - 4)
+        : national;
+    return '${widget.dialCode} ••••••$tail';
+  }
 
   String generateRandomPassword({int length = 48}) {
     const chars =
@@ -50,6 +76,12 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
 
   Future<void> _handleVerify() async {
     final pin = _pinController.text.trim();
+    if (pin.length != _pinLength) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Please enter the $_pinLength-digit code')),
+      );
+      return;
+    }
     if (pin.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -63,7 +95,9 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
     try {
       final authRepo = ref.read(authRepositoryProvider);
 
-      if (widget.email != "reviewer@wellcheck.com" &&
+      if (_isSms) {
+        await authRepo.verifyPhoneOtp(widget.phone, pin);
+      } else if (widget.email != "reviewer@wellcheck.com" &&
           widget.email != "admin@wellcheck.com") {
         await authRepo.verifyOTP(widget.email, pin);
       } else {
@@ -104,6 +138,25 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
       //   await storage.write(key: 'biometric_login_enabled', value: 'true');
       // }
 
+      // Keep auth.users and profiles in sync: the verified E.164 number (with
+      // its country code) is the single source of truth for the profile row.
+      final signedInUser = Supabase.instance.client.auth.currentUser;
+      final verifiedPhone = signedInUser?.phone ?? '';
+      if (verifiedPhone.isNotEmpty) {
+        try {
+          await authRepo.syncPhoneToProfile(
+            verifiedPhone,
+            countryCode: widget.method == OtpMethod.sms ? widget.dialCode : '',
+          );
+        } catch (e) {
+          debugPrint('Profile phone sync failed: $e');
+        }
+      }
+      try {
+        await authRepo.syncEmailToProfile();
+      } catch (e) {
+        debugPrint('Profile email sync failed: $e');
+      }
       if (mounted) {
         // Force a re-fetch of the profile just in case it was cached as null
         ref.invalidate(currentUserProfileProvider);
@@ -145,8 +198,18 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
             ref.read(userRoleProvider.notifier).setRole(matchedRole);
             focusNode.unfocus();
             //  await  PulseService().broadcastPulse(null);
+            final isSpecialAccount =
+                widget.email == "admin@wellcheck.com" ||
+                widget.email == "reviewer@wellcheck.com";
+            final hasVerifiedPhone =
+                (Supabase.instance.client.auth.currentUser?.phone ?? '')
+                    .trim()
+                    .isNotEmpty;
             if (widget.email == "admin@wellcheck.com") {
               context.go('/admin-dashboard');
+            } else if (!isSpecialAccount && !hasVerifiedPhone) {
+              // Existing account signed in with email but no phone linked yet.
+              context.go('/verify-contact?type=phone&next=/dashboard');
             } else {
               // await initializeBackgroundService();
               // await startWellCheckService(restart: true);
@@ -214,7 +277,7 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Check Your Email',
+              _isSms ? 'Check Your Messages' : 'Check Your Email',
               style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                 fontWeight: FontWeight.bold,
                 color: ShieldColors.activeTeal,
@@ -222,7 +285,7 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              'We sent an 8-digit pin to ${widget.email}. Enter it below to secure your session.',
+              'We sent a $_pinLength-digit code to $_maskedTarget. Enter it below to secure your session.',
               style: const TextStyle(color: ShieldColors.textLabel),
             ),
             const SizedBox(height: 32),

@@ -125,7 +125,7 @@ class HealthRepository {
         'user_id': userId,
         'family_id': familyId,
         'user_name': userName,
-        'event_type': 'heartbeat',
+        'event_type': 'signup_sync',
         'title': 'Joined the Shield',
         'description': userName.trim().isEmpty
             ? 'A new member joined the shield.'

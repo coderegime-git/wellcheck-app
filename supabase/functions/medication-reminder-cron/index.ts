@@ -28,6 +28,21 @@ const HISTORICAL_FIX_CUTOFF = "2026-10-30T07:30:00.000Z";
 // Repeat gap: Slightly under 1 min (50 seconds) so cron jitter doesn't skip a cycle.
 const REPEAT_GAP_MS = 50 * 1000;
 
+// Reminder cadence chosen by the family leader per medication
+// (`medications.reminder_mode`):
+//   continuous   - repeat as soon as the cron cadence allows (50 s), as before
+//   intermittent - repeat at most once every 30 minutes, for people who are out
+//                  and do not need a reminder every few minutes
+const INTERMITTENT_REPEAT_GAP_MS = 30 * 60 * 1000;
+
+/** Minimum gap between two repeat alerts for one medication. */
+function repeatGapMs(med: any): number {
+  const mode = String(med?.reminder_mode ?? "").toLowerCase().trim();
+  return mode === "intermittent"
+    ? INTERMITTENT_REPEAT_GAP_MS
+    : REPEAT_GAP_MS;
+}
+
 // Pre-dose reminders, mirroring the local scheduler in
 // lib_phone/services/dose_notification_service.dart (`_countdownMinutes` = 15,
 // `_repeatInterval` = 5): a reminder at 15, 10 and 5 minutes before the dose.
@@ -1516,6 +1531,18 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
             console.log(
               `[Stage3] Dose ${log.id} resolved as ${handled.status}; stopping repeats`,
             );
+            return { ok: false };
+          }
+
+          // Intermittent medications only repeat every 30 minutes. The query
+          // above already excludes anything alerted in the last 50 s, so this
+          // check simply leaves the row untouched (last_alerted_at is not
+          // re-stamped) until its 30-minute window opens again.
+          const lastAlertedAt = Date.parse(String(log.last_alerted_at ?? ""));
+          if (
+            !Number.isNaN(lastAlertedAt) &&
+            now.getTime() - lastAlertedAt < repeatGapMs(med)
+          ) {
             return { ok: false };
           }
 

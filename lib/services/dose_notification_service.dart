@@ -22,6 +22,10 @@ class DoseNotificationService {
   static const _missedGraceMinutes = 5;
   static const _missedInterval = 1; // minutes between missed reminders
   static const _missedRepeats = 6; // missed reminders after the dose time
+  // Intermittent mode (medications.reminder_mode = 'intermittent'): instead of
+  // nagging every minute, repeat every 30 minutes, four times.
+  static const _intermittentInterval = 30;
+  static const _intermittentRepeats = 4;
   final _plugin = FlutterLocalNotificationsPlugin();
   bool _ready = false;
   static const _maxPending = 60; // iOS cap is 64, leave headroom
@@ -106,8 +110,14 @@ class DoseNotificationService {
     );
 
     // Every unlogged dose of every scheduled time, across the next days.
-    final doses =
-        <({String id, String name, String dosage, DateTime at, int index})>[];
+    final doses = <({
+      String id,
+      String name,
+      String dosage,
+      DateTime at,
+      int index,
+      String reminderMode,
+    })>[];
     for (final m in myMeds) {
       final medId = m.id as String;
       final List<String> times = List<String>.from(
@@ -135,6 +145,7 @@ class DoseNotificationService {
           at: upcoming[i],
           // keeps the 09:00 and 12:00 notifications of one med apart
           index: i,
+          reminderMode: '${m.reminderMode ?? 'continuous'}',
         ));
       }
     }
@@ -170,7 +181,13 @@ class DoseNotificationService {
       //     ? 30
       //     : 3; // nearest dose gets 30 minutes of reminders
       // final cost = 1 + _countdownMinutes + repeats;
-      final repeats = i == 0 ? _missedRepeats : 3;
+      final intermittent = d.reminderMode == 'intermittent';
+      final repeats = intermittent
+          ? _intermittentRepeats
+          : (i == 0 ? _missedRepeats : 3);
+      final missedInterval = intermittent
+          ? _intermittentInterval
+          : _missedInterval;
       final cost = 1 + (_countdownMinutes ~/ _repeatInterval) + repeats;
       if (cost > budget) break;
       budget -= cost;
@@ -183,6 +200,7 @@ class DoseNotificationService {
         doseIndex: d.index,
         mode: mode,
         repeats: repeats,
+        missedInterval: missedInterval,
       );
       scheduled.add(d.id);
       // try {
@@ -349,6 +367,7 @@ class DoseNotificationService {
     required int doseIndex,
     required AndroidScheduleMode mode,
     int repeats = _missedRepeats,
+    int missedInterval = _missedInterval,
   }) async {
     final now = DateTime.now();
     final start = dose.subtract(const Duration(minutes: _countdownMinutes));
@@ -404,11 +423,12 @@ class DoseNotificationService {
       );
     }
 
-    // Missed reminders: every _missedInterval minutes, on both Android and
-    // iOS, and separately for each schedule time of the medication.
+    // Missed reminders: every [missedInterval] minutes (1 minute for
+    // continuous, 30 minutes for intermittent), on both Android and iOS, and
+    // separately for each schedule time of the medication.
     for (var r = 0; r < repeats; r++) {
       final at = dose.add(
-        Duration(minutes: _missedGraceMinutes + r * _missedInterval),
+        Duration(minutes: _missedGraceMinutes + r * missedInterval),
       );
       if (!at.isAfter(now)) continue;
       final id = _repeatId(medId, doseIndex, r);

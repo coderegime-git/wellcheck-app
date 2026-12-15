@@ -23,6 +23,14 @@ class Medication {
   final bool isActive;
   final DateTime? scheduledAt;
 
+  /// How often a missed dose keeps alerting the person taking it.
+  ///
+  /// - `continuous`: keep nagging on the normal fast cadence (current behaviour)
+  /// - `intermittent`: only every 30 minutes
+  ///
+  /// Chosen by the family leader on the medication form.
+  final String reminderMode;
+
   Medication({
     required this.id,
     required this.assignedTo,
@@ -39,6 +47,7 @@ class Medication {
     this.daysOfWeek = const [],
     this.isActive = true,
     this.scheduledAt,
+    this.reminderMode = 'continuous',
   });
 
   factory Medication.fromJson(Map<String, dynamic> json) {
@@ -64,6 +73,7 @@ class Medication {
       scheduledAt: json['scheduled_at'] != null
           ? DateTime.tryParse(json['scheduled_at'].toString())
           : null,
+      reminderMode: json['reminder_mode'] as String? ?? 'continuous',
     );
   }
 
@@ -94,6 +104,10 @@ class Medication {
     doses.sort((a, b) => a.compareTo(b));
     return doses;
   }
+
+  /// True when this medication only repeats a missed reminder every 30 minutes
+  /// instead of nagging continuously.
+  bool get isIntermittentReminder => reminderMode == 'intermittent';
 
   /// Whether this medication is due on [date] according to its recurrence,
   /// start date and end date.
