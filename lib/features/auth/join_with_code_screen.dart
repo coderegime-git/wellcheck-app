@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import 'package:well_check_v3/core/data/auth_repository.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/navigation/shield_router.dart';
 
+import '../../services/app_rating_service.dart';
 import '../../services/referral_service.dart';
 
 class JoinWithCodeScreen extends ConsumerStatefulWidget {
@@ -90,6 +93,7 @@ class _JoinWithCodeScreenState extends ConsumerState<JoinWithCodeScreen> {
         focusNode.unfocus();
         ref.read(userRoleProvider.notifier).setRole(assignedRole);
         context.go('/profile-setup');
+        unawaited(AppRatingService.onFamilyMemberJoined());
       } else {
         throw Exception('Profile read returned null after join.');
       }

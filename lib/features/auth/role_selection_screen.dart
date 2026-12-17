@@ -218,7 +218,7 @@ class _RoleSelectionScreenState extends ConsumerState<RoleSelectionScreen> {
                             ),
                             const SizedBox(height: 12),
                             const Text(
-                              'Are you setting up a new protection network, or joining an existing one?',
+                              'Are you starting a Shield for your family, or joining one you were invited to?',
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 color: ShieldColors.textLabel,
@@ -228,9 +228,9 @@ class _RoleSelectionScreenState extends ConsumerState<RoleSelectionScreen> {
                             ),
                             const Spacer(),
                             _RoleCard(
-                              title: 'Start a New Family Shield',
+                              title: 'Start a New Family Shield.',
                               subtitle:
-                                  'Become the Leader and invite your loved ones.',
+                                  "You'll be the Leader and invite your loved ones.",
                               icon: Icons.shield_outlined,
                               isPrimary: true,
                               isLoading: _isCreating,
@@ -238,9 +238,9 @@ class _RoleSelectionScreenState extends ConsumerState<RoleSelectionScreen> {
                             ),
                             const SizedBox(height: 14),
                             _RoleCard(
-                              title: 'Join with Code',
+                              title: 'Join with Code.',
                               subtitle:
-                                  'I have a 6-digit invite PIN from a Family Leader.',
+                                  'Someone in my family sent me a 6-digit code.',
                               icon: Icons.pin_outlined,
                               onTap: _isCreating
                                   ? null

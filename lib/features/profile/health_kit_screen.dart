@@ -23,9 +23,8 @@ class HealthKitInfoScreen extends StatelessWidget {
             const SizedBox(height: 16),
 
             const Text(
-              'Well Check integrates with Apple Health to securely access '
-              'health and wellness data to support health monitoring and '
-              'family safety features.',
+              'Well-Check uses your heart rate and steps to spot when something '
+              'may be wrong, so your family can check on you.',
               style: TextStyle(fontSize: 16),
             ),
 

@@ -363,6 +363,7 @@ GoRouter shieldRouter(Ref ref) {
             email: q['email'] ?? '',
             phone: q['phone'] ?? '',
             dialCode: q['dial'] ?? '',
+            allowSignup: q['signup'] != '0',
           );
         },
       ),

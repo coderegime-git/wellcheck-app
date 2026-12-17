@@ -78,11 +78,8 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
           builder: (context) => AlertDialog(
             title: const Text('Connect Apple Health'),
             content: const Text(
-              'Well Check integrates with Apple Health to securely access '
-              'health and wellness data such as heart rate, steps, and activity '
-              'information.\n\n'
-              'This data helps provide wellness monitoring, health insights, '
-              'and family safety features within the app.\n\n'
+              'Well-Check uses your heart rate and steps to spot when something '
+              'may be wrong, so your family can check on you.\n\n'
               'Your health data is only accessed with your permission and can '
               'be managed at any time through Apple Health settings.',
             ),
@@ -107,7 +104,6 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
     initializeFCM();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) askForPhoneVerification(context, ref);
-      //
     });
   }
 
@@ -140,7 +136,7 @@ class _LeaderDashboardState extends ConsumerState<LeaderDashboard> {
               const SizedBox(height: 20),
 
               const Text(
-                'Welcome to Well Check',
+                'Welcome to Well-Check',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
               ),
@@ -4051,7 +4047,7 @@ class _GuidedSetupSheetState extends State<_GuidedSetupSheet> {
                                 ),
                           ),
                           Text(
-                            'A few steps to protect your family',
+                            '4 quick steps to get your Shield started',
                             style: Theme.of(context).textTheme.bodySmall
                                 ?.copyWith(color: ShieldColors.textLabel),
                           ),
@@ -4110,9 +4106,8 @@ class _GuidedSetupSheetState extends State<_GuidedSetupSheet> {
                   index: 4,
                   icon: Icons.grid_view_rounded,
                   iconColor: ShieldColors.activeTeal,
-                  title: 'Explore the Command Center',
-                  subtitle:
-                      'Set safe zones, schedules, check-ins, and more from the MENU.',
+                  title: 'Explore the Menu.',
+                  subtitle: 'Safe zones, schedules, check-ins and more.',
                   actionLabel: 'Open Menu',
                   onTap: widget.onOpenCommandCenter,
                 ),

@@ -120,7 +120,7 @@ class _SplashScreenState extends State<SplashScreen> {
             '• 💊  Medication reminders\n'
             '• 🆘  SOS emergency alerts\n'
             '• 📍  Safe zone entry/exit\n\n'
-            'WellCheck works best with notifications enabled.'
+            'Well-Check works best with notifications enabled.'
             'Please enable them in your device Settings to stay protected.',
             style: TextStyle(fontSize: 14, height: 1.6),
           ),

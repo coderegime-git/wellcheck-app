@@ -18,6 +18,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:intl/intl.dart';
 
 import '../../main.dart';
+import '../../services/app_rating_service.dart';
 import '../safety/services/location_service.dart';
 import '../safety/services/pulse_service.dart';
 
@@ -1757,6 +1758,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                         ),
                       ),
                     );
+                    unawaited(AppRatingService.onSuccessfulCheckIn());
                     final safety = ref.invalidate(safetyRepositoryProvider);
 
                     final profile = await ref.read(

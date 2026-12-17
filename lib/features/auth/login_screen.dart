@@ -140,7 +140,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   Future<bool> _loginWithBiometrics() async {
     try {
       final authenticated = await _localAuth.authenticate(
-        localizedReason: 'Authenticate to sign in to WellCheck',
+        localizedReason: 'Authenticate to sign in to Well-Check',
         // biometricOnly: true,
         options: const AuthenticationOptions(
           stickyAuth: true,
@@ -301,7 +301,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       final target = isEmail
           ? 'email=${Uri.encodeComponent(email)}'
           : 'phone=${Uri.encodeComponent(phone)}&dial=${Uri.encodeComponent(_dialCode)}';
-      context.push('/otp?method=${_method.name}&$target');
+      context.push('/otp?method=${_method.name}&signup=0&$target');
     } catch (e) {
       if (!mounted) return;
       final err = e.toString().toLowerCase();

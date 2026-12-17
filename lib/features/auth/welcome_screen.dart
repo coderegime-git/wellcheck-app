@@ -96,7 +96,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
               ),
               const SizedBox(height: 48),
               Text(
-                'Verified Safety,\nConnected Families.',
+                'Know Your Loved Ones are OK.',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.headlineMedium?.copyWith(
                   fontWeight: FontWeight.bold,
@@ -105,7 +105,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
               ),
               const SizedBox(height: 16),
               Text(
-                'Replace passive tracking with a\nreal-time safety pulse.',
+                'A simple daily check-in for the\npeople you care about.',
                 textAlign: TextAlign.center,
                 style: Theme.of(
                   context,
@@ -116,7 +116,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                 width: double.infinity,
                 child: ElevatedButton(
                   onPressed: () => context.push('/register'),
-                  child: const Text('CREATE AN ACCOUNT'),
+                  child: const Text('GET STARTED'),
                 ),
               ),
               const SizedBox(height: 24),

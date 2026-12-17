@@ -27,6 +27,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 
 import '../main.dart';
+import 'app_rating_service.dart';
 import 'life360_places.dart'
     show SavedPlace, PlacesRepository, PlacesListScreen;
 
@@ -117,6 +118,7 @@ class CheckInService {
         print("Push failed: $e");
       } //
     }
+    unawaited(AppRatingService.onSuccessfulCheckIn());
   }
 }
 

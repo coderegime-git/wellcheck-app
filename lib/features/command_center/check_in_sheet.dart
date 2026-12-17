@@ -14,6 +14,7 @@ import 'package:geolocator/geolocator.dart';
 
 import '../../core/data/safety_repository.dart';
 import '../../core/notifications/checkin_service.dart';
+import '../../services/app_rating_service.dart';
 import '../../main.dart';
 
 class CheckInSheet extends ConsumerStatefulWidget {
@@ -192,6 +193,7 @@ class _CheckInSheetState extends ConsumerState<CheckInSheet> {
                 : Colors.orange,
           ),
         );
+        unawaited(AppRatingService.onSuccessfulCheckIn());
       }
     } catch (e) {
       if (mounted) {
@@ -700,6 +702,7 @@ class _ScheduleCheckInSheetState extends ConsumerState<ScheduleCheckInSheet> {
                 : Colors.orange,
           ),
         );
+        unawaited(AppRatingService.onSuccessfulCheckIn());
       }
     } catch (e) {
       if (mounted) {

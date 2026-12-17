@@ -105,7 +105,7 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
           if (!mounted) return;
           setState(
             () => _phoneError =
-                'This number is already linked to another WellCheck account. '
+                'This number is already linked to another Well-Check account. '
                 "Sign in with that account's email, or use a different phone number.",
           );
           _formKey.currentState!.validate();
@@ -325,7 +325,7 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                         ),
                       )
                     : const Text(
-                        'Save & Enter Dashboard',
+                        'Continue',
                         key: ValueKey('label'),
                         style: TextStyle(
                           fontSize: 16,
@@ -356,7 +356,7 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                         const _ShieldBadge(icon: Icons.person_outline_rounded),
                         const SizedBox(height: 24),
                         Text(
-                          'Complete Your Profile',
+                          'About You',
                           textAlign: TextAlign.center,
                           style: Theme.of(context).textTheme.headlineMedium
                               ?.copyWith(
@@ -367,7 +367,7 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                         ),
                         const SizedBox(height: 12),
                         const Text(
-                          'So your family shield knows exactly who you are.',
+                          'So your Shield knows who is checking in.',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: ShieldColors.textLabel,

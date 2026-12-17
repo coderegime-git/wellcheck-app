@@ -39,7 +39,7 @@ Future<void> initializeBackgroundService() async {
   // ✅ ADD THIS BLOCK
   const AndroidNotificationChannel channel = AndroidNotificationChannel(
     'well_check_channel',
-    'Well Check Background Service',
+    'Well-Check Background Service',
     description: 'This channel is used for background monitoring',
     importance: Importance.low,
   );

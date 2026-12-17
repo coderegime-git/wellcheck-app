@@ -244,7 +244,7 @@ class LocationService {
         distanceFilter: 10,
         intervalDuration: const Duration(seconds: 20),
         foregroundNotificationConfig: const ForegroundNotificationConfig(
-          notificationTitle: 'Well Check Active',
+          notificationTitle: 'Well-Check Active',
           notificationText: 'Tracking location in background',
           notificationIcon: const AndroidResource(
             name: 'ic_stat_notify',

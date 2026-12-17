@@ -32,11 +32,13 @@ import '../../core/data/tools_repository.dart';
 import '../../core/navigation/shield_router.dart';
 import '../../core/notifications/push_notification_service.dart';
 import '../../main.dart';
+import '../../services/app_rating_service.dart';
 import '../../services/dose_live_activity_service.dart';
 import '../../services/dose_logging_service.dart';
 import '../../services/dose_notification_service.dart';
 import '../../services/driving_detection_motion.dart';
 import '../../services/life360_location_service.dart';
+import '../auth/phone_verification_prompt.dart';
 import '../driving_detection/activity_recognition_service.dart';
 import '../safety/services/location_service.dart';
 import '../safety/services/pulse_service.dart';
@@ -104,6 +106,9 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) askForPhoneVerification(context, ref);
+    });
     _initVoice();
 
     _pulseController = AnimationController(
@@ -993,6 +998,7 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                 : Colors.orange,
           ),
         );
+        unawaited(AppRatingService.onSuccessfulCheckIn());
       }
     } catch (e) {
       print(e.toString());

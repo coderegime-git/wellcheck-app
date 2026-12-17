@@ -62,12 +62,38 @@ const MISSED_NAG_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 // Max repeat alerts per cron run (protects the rate limit)
 const MAX_REPEATS_PER_RUN = 155;
 
-// Local notifications on Android and iOS expire after ~30 minutes (maximum ~26 notifications).
-// After 30 minutes from scheduled_at, if the dose is still missed, failover to cloud push.
-const LOCAL_NOTIFICATION_EXPIRY_MS = 30 * 60 * 1000;
-
 // Grace period after a dose's scheduled_at before it is marked missed.
 const GRACE_PERIOD_MS = 5 * 60 * 1000;
+
+// Missed repeats the device schedules locally (mirrors lib/services/dose_notification_service.dart):
+// continuous = 6 reminders 1 minute apart, intermittent = 4 reminders 30 minutes apart.
+const CONTINUOUS_MISSED_REPEATS = 6;
+const INTERMITTENT_MISSED_REPEATS = 4;
+const CONTINUOUS_MISSED_INTERVAL_MS = 60 * 1000;
+
+function isIntermittentMed(med: any): boolean {
+  return String(med?.reminder_mode ?? "").toLowerCase().trim() ===
+    "intermittent";
+}
+
+/**
+ * How long the on-device scheduler keeps nagging for one dose of this med,
+ * measured from `scheduled_at`. Every mode has its own local expiry, so the
+ * cloud failover starts exactly when the device stops instead of leaving a
+ * dead zone (continuous) or double-notifying (intermittent).
+ */
+function localCoverMs(med: any): number {
+  const intermittent = isIntermittentMed(med);
+  const repeats = intermittent
+    ? INTERMITTENT_MISSED_REPEATS
+    : CONTINUOUS_MISSED_REPEATS;
+  const interval = intermittent
+    ? INTERMITTENT_REPEAT_GAP_MS
+    : CONTINUOUS_MISSED_INTERVAL_MS;
+  // Last local missed reminder = GRACE + (repeats - 1) * interval after the
+  // dose; one extra minute of buffer before the cloud takes over.
+  return GRACE_PERIOD_MS + (repeats - 1) * interval + 60 * 1000;
+}
 
 // A dose is considered "handled" when a taken / not_taken / skipped log exists for
 // the same slot. This is the MAXIMUM window; it is clamped to half the gap between
@@ -389,29 +415,6 @@ async function sendLeaderMissedAlert(
     "medication_missed",
     null, // Leaders don't follow a single medication sync status
     true, // Bypass sync filter for leaders/monitors
-  );
-}
-
-// Stage 1: "time to take it" -> assigned care recipient (senior/student)
-async function notifyMedicationReminder(
-  supabase: Supabase,
-  med: any,
-): Promise<PushResult> {
-  if (!med.assigned_to) return { ok: true, rateLimited: false };
-
-  if (EXCLUDED_FAMILY_IDS.has(med.family_id)) {
-    console.log("Skipping reminder for excluded family:", med.family_id);
-    return { ok: true, rateLimited: false };
-  }
-
-  return await sendPushToUsers(
-    supabase,
-    [med.assigned_to],
-    "💊 Medication Reminder",
-    `Time to take ${med.medication_name}`,
-    "medication_reminder",
-    med.id, // Pass medicationId for sync filtering
-    false, // Care recipient: apply sync filter
   );
 }
 
@@ -873,6 +876,85 @@ async function advanceMedicationSchedule(
 }
 
 /**
+ * Every scheduled slot of [med] in (from, to], built from `schedule_times` and
+ * the recurrence rule instead of `scheduled_at`.
+ *
+ * `scheduled_at` is only a cursor to the next pending dose, so the second dose
+ * of the same day (09:05 after 09:00) never appeared as a slot of its own and
+ * never received its own pre-dose marks. Slots before the cursor are skipped:
+ * they were already handled, missed or advanced past.
+ */
+function slotsInWindow(med: any, from: Date, to: Date): string[] {
+  const times = parseScheduleTimes(med);
+  if (times.length === 0) return [];
+
+  const zone = resolveZone(med);
+  const pointerMs = Date.parse(String(med?.scheduled_at ?? ""));
+  const fromParts = partsIn(zone, from);
+  const toParts = partsIn(zone, to);
+  const spanDays = Math.min(
+    MAX_DAYS_AHEAD,
+    Math.max(1, daysBetweenKeys(dateKey(fromParts), dateKey(toParts)) + 2),
+  );
+
+  const slots: { ms: number; iso: string }[] = [];
+  for (let offset = -1; offset <= spanDays; offset++) {
+    const day = addDays(fromParts, offset);
+    if (!isScheduledOnDay(med, day)) continue;
+    for (const time of times) {
+      const candidate = wallToUtc(zone, day, time.hour, time.minute);
+      const ms = candidate.getTime();
+      if (ms <= from.getTime() || ms > to.getTime()) continue;
+      if (!Number.isNaN(pointerMs) && ms < pointerMs) continue;
+      slots.push({ ms, iso: candidate.toISOString() });
+    }
+  }
+  slots.sort((a, b) => a.ms - b.ms);
+  return slots.map((s) => s.iso);
+}
+
+/**
+ * Claims one pre-dose mark for (medication, slot, offset) so overlapping cron
+ * runs send it exactly once. Falls back to the legacy per-medication
+ * `reminder_sent_at` column when the marks table has not been migrated yet.
+ */
+async function claimPreDoseMark(
+  supabase: Supabase,
+  med: any,
+  slotIso: string,
+  offset: number,
+  now: Date,
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("medication_reminder_marks")
+    .upsert(
+      {
+        medication_id: med.id,
+        slot_at: slotIso,
+        offset_minutes: offset,
+        sent_at: now.toISOString(),
+      },
+      {
+        onConflict: "medication_id,slot_at,offset_minutes",
+        ignoreDuplicates: true,
+      },
+    )
+    .select("id");
+
+  if (!error) return (data?.length ?? 0) > 0;
+
+  console.error("[Stage1] pre-dose mark claim failed, using legacy dedupe:", error);
+  const lastReminderAt = Date.parse(String(med.reminder_sent_at ?? ""));
+  if (
+    !Number.isNaN(lastReminderAt) &&
+    now.getTime() - lastReminderAt < PRE_DOSE_DEDUPE_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Half the shortest gap between two doses, so the matching window can never
  * overlap a neighbouring slot. A 3-minute gap yields ~90 s.
  */
@@ -1059,95 +1141,156 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
     let advanced = 0;
 
     // ---------- STAGE 1: pre-dose reminders (T-15, T-10, T-5) ----------
-    // Same cadence as the local notifications, but sent as pushes only when the
-    // dose is not synced to the device (is_synced = false).
+    // Same cadence as the local notifications, expanded per dose slot: every
+    // schedule time of every medication (09:00 and 09:05, or two medications
+    // five minutes apart) gets its own marks, not just the `scheduled_at`
+    // cursor. Pushes are sent only when the dose is not synced to the device
+    // (is_synced = false).
+    const preDoseLookback = new Date(now.getTime() - STALE_SLOT_MS).toISOString();
+
     const { data: dueSoon, error: dueSoonErr } = await supabase
       .from("medications")
       .select("*")
       .eq("is_active", true)
-      .eq("reminder_sent", false)
       .not("scheduled_at", "is", null)
       .neq("recurrence", "as_needed")
-      .gt("scheduled_at", now.toISOString())
+      .gte("scheduled_at", preDoseLookback)
       .lte("scheduled_at", reminderLookahead.toISOString());
 
     if (dueSoonErr) throw dueSoonErr;
 
-    console.log("Reminders to send:", dueSoon?.length ?? 0);
+    console.log("Medications in pre-dose window:", dueSoon?.length ?? 0);
 
-    let remindersSent = 0;
+    // Drop marks older than two days so the table stays small.
+    try {
+      await supabase
+        .from("medication_reminder_marks")
+        .delete()
+        .lt(
+          "slot_at",
+          new Date(now.getTime() - 2 * MISSED_NAG_LOOKBACK_MS).toISOString(),
+        );
+    } catch (e) {
+      console.log("[Stage1] mark cleanup skipped:", e);
+    }
+
+    // Marks due right now, grouped per care recipient: one person with several
+    // medications due in the same minute gets a single push listing them.
+    type PreDoseMark = { med: any; slotIso: string; dueOffset: number };
+    const marksByUser = new Map<string, PreDoseMark[]>();
+
     for (const med of dueSoon ?? []) {
       try {
-        const slotIso = med.scheduled_at as string;
-        const slotMs = Date.parse(slotIso);
-        if (Number.isNaN(slotMs)) continue;
+        if (EXCLUDED_FAMILY_IDS.has(med.family_id)) continue;
+        if (!med.assigned_to) continue;
 
-        // Which reminder mark (T-15 / T-10 / T-5) is due right now?
-        const diffMs = slotMs - now.getTime();
-        const dueOffset = PRE_DOSE_REMINDER_MINUTES.find((minutes) => {
-          const target = minutes * 60000;
-          return diffMs <= target && diffMs > target - PRE_DOSE_MARK_WINDOW_MS;
-        });
-        if (dueOffset === undefined) continue; // not on a reminder mark
+        // A synced device schedules its own local 15/10/5 reminders for every
+        // dose; the cloud must stay quiet so the user is not notified twice.
+        if (med.is_synced === true) continue;
 
-        // A synced device schedules its own local 15/10/5 reminders; the cloud
-        // must stay quiet so the user is not notified twice.
-        if (med.is_synced === true) {
-          console.log(
-            `[LOCAL_SYNC_ACTIVE] Skipping T-${dueOffset} reminder for ${med.medication_name} (is_synced=true)`,
+        const slots = slotsInWindow(med, now, reminderLookahead);
+        const pointerIso = String(med.scheduled_at ?? "");
+
+        for (const slotIso of slots) {
+          const slotMs = Date.parse(slotIso);
+          if (Number.isNaN(slotMs)) continue;
+
+          // Which reminder mark (T-15 / T-10 / T-5) is due right now?
+          const diffMs = slotMs - now.getTime();
+          const dueOffset = PRE_DOSE_REMINDER_MINUTES.find((minutes) => {
+            const target = minutes * 60000;
+            return diffMs <= target &&
+              diffMs > target - PRE_DOSE_MARK_WINDOW_MS;
+          });
+          if (dueOffset === undefined) continue; // not on a reminder mark
+
+          // A dose logged early (e.g. 8:50 for a 9:00 slot) must never be reminded.
+          const handled = await findHandledLogForSlot(supabase, med, slotIso);
+          if (handled) {
+            console.log(
+              `[Stage1] ${med.medication_name} already ${handled.status} for ${slotIso}; skipping reminder`,
+            );
+            if (slotIso === pointerIso) {
+              await supabase
+                .from("medications")
+                .update({
+                  reminder_sent: true,
+                  reminder_sent_at: now.toISOString(),
+                })
+                .eq("id", med.id)
+                .eq("scheduled_at", slotIso);
+            }
+            continue;
+          }
+
+          // Claim this (medication, slot, mark) so an overlapping run cannot
+          // send it twice and so the next mark of the same slot still fires.
+          const claimed = await claimPreDoseMark(
+            supabase,
+            med,
+            slotIso,
+            dueOffset,
+            now,
           );
-          continue;
-        }
+          if (!claimed) {
+            console.log(
+              `[Stage1] T-${dueOffset} for ${med.medication_name} (${slotIso}) already sent; skipping`,
+            );
+            continue;
+          }
 
-        // Guard against a duplicate cron run inside the same minute.
-        const lastReminderAt = Date.parse(String(med.reminder_sent_at ?? ""));
-        if (
-          !Number.isNaN(lastReminderAt) &&
-          now.getTime() - lastReminderAt < PRE_DOSE_DEDUPE_MS
-        ) {
-          continue;
-        }
+          // Keep the legacy cursor columns in step for the pointer slot.
+          if (slotIso === pointerIso) {
+            await supabase
+              .from("medications")
+              .update({ reminder_sent_at: now.toISOString() })
+              .eq("id", med.id)
+              .eq("scheduled_at", slotIso);
+          }
 
-        // A dose logged early (e.g. 8:50 for a 9:00 slot) must never be reminded.
-        const handled = await findHandledLogForSlot(supabase, med, slotIso);
-        if (handled) {
-          console.log(
-            `[Stage1] ${med.medication_name} already ${handled.status} for ${slotIso}; skipping reminder`,
-          );
-          await supabase
-            .from("medications")
-            .update({
-              reminder_sent: true,
-              reminder_sent_at: now.toISOString(),
-            })
-            .eq("id", med.id)
-            .eq("scheduled_at", slotIso);
-          continue;
+          const list = marksByUser.get(med.assigned_to) ?? [];
+          list.push({ med, slotIso, dueOffset });
+          marksByUser.set(med.assigned_to, list);
         }
+      } catch (e) {
+        console.log("Reminder error:", e);
+      }
+    }
 
-        const result = await notifyMedicationReminder(supabase, med);
+    let remindersSent = 0;
+    for (const [userId, marks] of marksByUser.entries()) {
+      try {
+        const names = [
+          ...new Set(
+            marks.map((m) => m.med.medication_name).filter(Boolean),
+          ),
+        ];
+        const title = "💊 Medication Reminder";
+        const body = names.length === 1
+          ? `Time to take ${names[0]}`
+          : `Time to take: ${names.join(", ")}`;
+
+        const result = await sendPushToUsers(
+          supabase,
+          [userId],
+          title,
+          body,
+          "medication_reminder",
+          null, // already filtered per med above
+          true,
+        );
 
         if (result.rateLimited) {
           rateLimitedThisRun = true;
           continue;
         }
 
-        // Only stamp the time: `reminder_sent` stays false so the T-10 and T-5
-        // marks still fire for this same dose.
-        await supabase
-          .from("medications")
-          .update({
-            reminder_sent_at: now.toISOString(),
-          })
-          .eq("id", med.id)
-          .eq("scheduled_at", slotIso);
-
-        remindersSent++;
+        remindersSent += marks.length;
         console.log(
-          `T-${dueOffset} reminder processed for: ${med.medication_name} (slot ${slotIso})`,
+          `[Stage1] Reminder sent to ${userId}: ${names.join(", ")} (${marks.map((m) => `T-${m.dueOffset}@${m.slotIso}`).join(", ")})`,
         );
       } catch (e) {
-        console.log("Reminder error:", e);
+        console.log("Reminder push error:", e);
       }
     }
 
@@ -1298,15 +1441,18 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
                 : recipients.careRecipients;
 
             if (targetRecipients.length > 0) {
-              for (const { med, slotIso } of meds) {
+              const eligible: { med: any; slotIso: string }[] = [];
+
+              for (const item of meds) {
+                const { med, slotIso } = item;
                 const doseScheduledTime = new Date(slotIso).getTime();
+                // Each reminder mode has its own local coverage window.
                 const isLocalNotificationExpired =
-                  (now.getTime() - doseScheduledTime) >=
-                    LOCAL_NOTIFICATION_EXPIRY_MS;
+                  (now.getTime() - doseScheduledTime) >= localCoverMs(med);
 
                 if (isLocalNotificationExpired && med.is_synced === true) {
                   console.log(
-                    `[SYNC_FAILOVER] Medication ${med.id} (${med.medication_name}) overdue >30m in Stage 2. Updating is_synced -> false.`,
+                    `[SYNC_FAILOVER] Medication ${med.id} (${med.medication_name}) overdue past local coverage in Stage 2. Updating is_synced -> false.`,
                   );
                   await supabase
                     .from("medications")
@@ -1315,14 +1461,33 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
                   med.is_synced = false;
                 }
 
+                // The device is still nagging locally for this dose.
+                if (med.is_synced === true && !isLocalNotificationExpired) {
+                  continue;
+                }
+                eligible.push(item);
+              }
+
+              if (eligible.length > 0) {
+                const names = [
+                  ...new Set(
+                    eligible
+                      .map(({ med }) => med.medication_name)
+                      .filter(Boolean),
+                  ),
+                ];
+                const body = names.length === 1
+                  ? `${names[0]} was not marked as taken`
+                  : `${names.join(", ")} were not marked as taken`;
+
                 const userRes = await sendPushToUsers(
                   supabase,
                   targetRecipients,
                   "⚠️ Missed Medication",
-                  `${med.medication_name} was not marked as taken`,
+                  body,
                   "medication_missed",
-                  med.id, // Pass medicationId for sync filtering
-                  isLocalNotificationExpired, // Bypass sync filter if local notifications expired
+                  null, // eligibility handled per med above
+                  true,
                 );
                 if (userRes.rateLimited) return { rateLimited: true };
               }
@@ -1489,11 +1654,21 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
       }
 
       // Repeat alerts go to SENIOR and STUDENT ONLY until logged!
-      const repeatPromises = (missedLogs ?? []).map(async (log) => {
+      // Every missed dose row is evaluated independently (so several
+      // medications and several times per day each keep their own cadence),
+      // then delivered as ONE consolidated push per recipient.
+      type RepeatItem = {
+        log: any;
+        med: any;
+        medName: string;
+        slotIso: string;
+        targets: string[];
+      };
+      const eligibleRepeats: RepeatItem[] = [];
+
+      for (const log of missedLogs ?? []) {
         try {
-          if (EXCLUDED_FAMILY_IDS.has(log.family_id)) {
-            return { ok: false };
-          }
+          if (EXCLUDED_FAMILY_IDS.has(log.family_id)) continue;
 
           // Medication must still exist and be active
           const { data: med, error: medErr } = await supabase
@@ -1504,7 +1679,7 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
 
           if (medErr) {
             console.error("Failed to fetch medication:", medErr);
-            return { ok: false };
+            continue;
           }
 
           if (!med || !med.is_active) {
@@ -1512,7 +1687,7 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
               .from("dose_logs")
               .update({ nag_active: false })
               .eq("id", log.id);
-            return { ok: false };
+            continue;
           }
 
           // Stop as soon as THIS slot is handled. Scoped to the slot window so a
@@ -1531,7 +1706,7 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
             console.log(
               `[Stage3] Dose ${log.id} resolved as ${handled.status}; stopping repeats`,
             );
-            return { ok: false };
+            continue;
           }
 
           // Intermittent medications only repeat every 30 minutes. The query
@@ -1543,17 +1718,18 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
             !Number.isNaN(lastAlertedAt) &&
             now.getTime() - lastAlertedAt < repeatGapMs(med)
           ) {
-            return { ok: false };
+            continue;
           }
 
-          // Check if local notification window has expired (30 mins from dose scheduled_at)
+          // The device keeps nagging for as long as the mode allows: the cloud
+          // only takes over once that mode's local coverage has expired.
           const doseScheduledTime = new Date(log.scheduled_at).getTime();
           const isLocalNotificationExpired =
-            (now.getTime() - doseScheduledTime) >= LOCAL_NOTIFICATION_EXPIRY_MS;
+            (now.getTime() - doseScheduledTime) >= localCoverMs(med);
 
           if (isLocalNotificationExpired && med.is_synced === true) {
             console.log(
-              `[SYNC_FAILOVER] Medication ${med.id} (${med.medication_name}) missed for >30m. Updating is_synced -> false to enable remote pushes.`,
+              `[SYNC_FAILOVER] Medication ${med.id} (${med.medication_name}) missed past local coverage. Updating is_synced -> false to enable remote pushes.`,
             );
             const { error: syncUpdateErr } = await supabase
               .from("medications")
@@ -1570,6 +1746,11 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
             }
           }
 
+          // Local scheduler is still covering this dose.
+          if (med.is_synced === true && !isLocalNotificationExpired) {
+            continue;
+          }
+
           // Claim the alert first so overlapping runs don't send it twice
           const { data: claimedLog, error: claimErr } = await supabase
             .from("dose_logs")
@@ -1583,9 +1764,9 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
 
           if (claimErr) {
             console.error("Could not claim missed alert:", claimErr);
-            return { ok: false };
+            continue;
           }
-          if (!claimedLog) return { ok: false };
+          if (!claimedLog) continue;
 
           // Find recipients: senior and student ONLY
           const recipients = await resolveFamilyRecipients(
@@ -1606,73 +1787,92 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
             console.log(
               `[Stage3] No senior/student found for log ${log.id}, skipping repeat`,
             );
-            return { ok: false };
+            continue;
           }
 
-          const medName = med.medication_name ?? "A medication";
-          const title = "⚠️ Medication Still Not Taken";
+          eligibleRepeats.push({
+            log,
+            med,
+            medName: med.medication_name ?? "A medication",
+            slotIso: log.scheduled_at,
+            targets: repeatTargets,
+          });
+        } catch (e) {
+          console.error("Repeated missed alert error:", e);
+        }
+      }
 
-          const scheduledDate = new Date(log.scheduled_at);
-          const zone = resolveZone(med);
-          const scheduledParts = partsIn(zone, scheduledDate);
+      // Group the eligible missed doses by recipient: a person with several
+      // medicines due at the same time gets one push listing all of them.
+      const repeatsByUser = new Map<string, RepeatItem[]>();
+      for (const item of eligibleRepeats) {
+        for (const userId of item.targets) {
+          const list = repeatsByUser.get(userId) ?? [];
+          list.push(item);
+          repeatsByUser.set(userId, list);
+        }
+      }
 
-          const formattedDate =
-            `${MONTH_LABELS[scheduledParts.month - 1]} ${
-              pad2(scheduledParts.day)
-            }, ${scheduledParts.year}`;
+      const title = "⚠️ Medication Still Not Taken";
+      for (const [userId, items] of repeatsByUser.entries()) {
+        try {
+          const lines = items.map((item) => {
+            const scheduledDate = new Date(item.slotIso);
+            const zone = resolveZone(item.med);
+            const p = partsIn(zone, scheduledDate);
+            const formattedDate =
+              `${MONTH_LABELS[p.month - 1]} ${pad2(p.day)}, ${p.year}`;
+            const hour12 = p.hour % 12 === 0 ? 12 : p.hour % 12;
+            const formattedTime = `${pad2(hour12)}:${
+              pad2(p.minute)
+            } ${p.hour < 12 ? "AM" : "PM"}`;
+            return {
+              medName: item.medName,
+              date: formattedDate,
+              time: formattedTime,
+              zone: zoneLabel(zone),
+            };
+          });
 
-          const hour12 = scheduledParts.hour % 12 === 0
-            ? 12
-            : scheduledParts.hour % 12;
-          const formattedTime = `${pad2(hour12)}:${
-            pad2(scheduledParts.minute)
-          } ${scheduledParts.hour < 12 ? "AM" : "PM"}`;
-
-          const timezoneLabel = zoneLabel(zone);
-
-          const body =
-            `${medName} scheduled medication has still not been marked as taken.\n` +
-            `Scheduled: ${formattedDate} at ${formattedTime} (${timezoneLabel})`;
+          const body = lines.length === 1
+            ? `${lines[0].medName} scheduled medication has still not been marked as taken.\n` +
+              `Scheduled: ${lines[0].date} at ${lines[0].time} (${lines[0].zone})`
+            : `These scheduled medications have still not been marked as taken:\n` +
+              lines.map((l) => `• ${l.medName} — ${l.time} (${l.date})`).join(
+                "\n",
+              );
 
           const sendStartedAt = new Date();
           console.log(
-            `[Stage3] Sending repeat missed alert to senior/student (${repeatTargets.length}: ${
-              repeatTargets.join(", ")
-            }) | med="${medName}" log=${log.id} ` +
-              `scheduled_at=${log.scheduled_at} sending_at=${sendStartedAt.toISOString()}`,
+            `[Stage3] Sending ${items.length} repeat missed alert(s) to senior/student ${userId} | logs=${
+              items.map((i) => i.log.id).join(",")
+            } sending_at=${sendStartedAt.toISOString()}`,
           );
 
           const result = await sendPushToUsers(
             supabase,
-            repeatTargets,
+            [userId],
             title,
             body,
             "medication_missed",
-            log.medication_id, // Pass medicationId for sync filtering
-            isLocalNotificationExpired, // Bypass sync filter if local notifications expired (>30m)
+            null, // eligibility handled per med above
+            true,
           );
 
           if (result.rateLimited) {
-            return { rateLimited: true };
+            rateLimitedThisRun = true;
+            break;
           }
 
-          const sentAt = new Date();
+          repeatsSent += items.length;
           console.log(
-            `[Stage3] Repeat alert sent | med="${medName}" log=${log.id} took=${
-              sentAt.getTime() - sendStartedAt.getTime()
-            }ms`,
+            `[Stage3] Repeat alert sent to ${userId} | meds=${
+              items.map((i) => i.medName).join(", ")
+            } took=${new Date().getTime() - sendStartedAt.getTime()}ms`,
           );
-          return { ok: true };
         } catch (e) {
           console.error("Repeated missed alert error:", e);
-          return { ok: false };
         }
-      });
-
-      const repeatResults = await Promise.all(repeatPromises);
-      repeatsSent = repeatResults.filter((r) => r.ok).length;
-      if (repeatResults.some((r) => r && r.rateLimited)) {
-        rateLimitedThisRun = true;
       }
     } else {
       console.log("Rate limited earlier in this run, skipping Stage 3");

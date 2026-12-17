@@ -323,10 +323,10 @@ class _StudentDashboardState extends ConsumerState<StudentDashboard> {
     initializeFCM();
     // locationService = Life360LocationService(Supabase.instance.client);
     // locationService.startSharingMyLocation();
-    // WidgetsBinding.instance.addPostFrameCallback((_) {
-    //   if (mounted) askForPhoneVerification(context, ref);
-    // });
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) askForPhoneVerification(context, ref);
+    });
   }
 
   @override

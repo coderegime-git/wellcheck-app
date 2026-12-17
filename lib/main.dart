@@ -31,6 +31,7 @@ import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/notifications/global_notification_wrapper.dart';
 import 'package:well_check_v3/features/safety/services/pulse_service.dart';
 import 'package:well_check_v3/core/navigation/no_network_gate.dart';
+import 'package:well_check_v3/services/app_rating_service.dart';
 import 'package:well_check_v3/services/connectivity_services.dart';
 import 'package:well_check_v3/services/dose_notification_service.dart';
 import 'package:well_check_v3/services/driving_detection_motion.dart';
@@ -86,7 +87,7 @@ Future<void> backgroundOnStart(ServiceInstance service) async {
     await service.setAsForegroundService();
 
     await service.setForegroundNotificationInfo(
-      title: 'Well Check',
+      title: 'Well-Check',
       content: 'Location tracking is active',
     );
   }
@@ -212,7 +213,7 @@ Future<void> initializeBackgroundService() async {
   if (Platform.isAndroid) {
     const channel = AndroidNotificationChannel(
       kLocationChannelId,
-      'Well Check Location',
+      'Well-Check Location',
       description: 'Location tracking status',
       importance: Importance.low,
     );
@@ -233,7 +234,7 @@ Future<void> initializeBackgroundService() async {
       autoStartOnBoot: true,
       isForegroundMode: true,
       notificationChannelId: kLocationChannelId,
-      initialNotificationTitle: 'Well Check',
+      initialNotificationTitle: 'Well-Check',
       initialNotificationContent: 'Location tracking is active',
       foregroundServiceNotificationId: 1001,
       foregroundServiceTypes: [AndroidForegroundType.location],
@@ -448,6 +449,7 @@ Future<void> _deferredInit() async {
     }(),
   ]);
 
+  await AppRatingService.recordFirstOpen();
   await MedicationNotificationService.initialize();
   await CheckinNotificationService.initialize();
   if (Platform.isIOS) await clearBadge();
@@ -636,7 +638,7 @@ class _WellCheckAppState extends ConsumerState<WellCheckApp> {
             '• 💊  Medication reminders\n'
             '• 🆘  SOS emergency alerts\n'
             '• 📍  Safe zone entry/exit\n\n'
-            'WellCheck works best with notifications enabled.'
+            'Well-Check works best with notifications enabled.'
             'Please enable them in your device Settings to stay protected.',
             style: TextStyle(fontSize: 14, height: 1.6),
           ),

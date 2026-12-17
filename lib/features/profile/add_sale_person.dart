@@ -324,7 +324,7 @@ class _AddSalespersonScreenState extends State<AddSalespersonScreen> {
       await Share.shareXFiles(
         [XFile(file.path)],
         text:
-            'WellCheck Referral QR Code\n'
+            'Well-Check Referral QR Code\n'
             '${_referralUrl!}',
       );
     } catch (e) {
@@ -506,7 +506,7 @@ class _AddSalespersonScreenState extends State<AddSalespersonScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   const Text(
-                    'WellCheck',
+                    'Well-Check',
                     style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
                   ),
 

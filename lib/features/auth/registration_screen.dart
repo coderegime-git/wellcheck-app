@@ -118,7 +118,7 @@ class _RegistrationScreenState extends ConsumerState<RegistrationScreen> {
             builder: (dialogContext) => AlertDialog(
               title: const Text('Number already registered'),
               content: Text(
-                'This number is already linked to an existing WellCheck '
+                'This number is already linked to an existing Well-Check '
                 'account. Sign in with your email and we will verify and '
                 'update this number instead of creating a new account.',
               ),
@@ -277,9 +277,11 @@ class _RegistrationScreenState extends ConsumerState<RegistrationScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              const Text(
-                'Initialize your family shield with an encrypted root account.',
-                style: TextStyle(color: ShieldColors.textLabel),
+              Text(
+                _method == OtpMethod.email
+                    ? "We'll email you a code to set up your Shield. No password needed."
+                    : "We'll text you a code to set up your Shield. No password needed.",
+                style: const TextStyle(color: ShieldColors.textLabel),
               ),
               //  const SizedBox(height: 32),
               const SizedBox(height: 28),
@@ -316,8 +318,8 @@ class _RegistrationScreenState extends ConsumerState<RegistrationScreen> {
               const SizedBox(height: 8),
               Text(
                 _method == OtpMethod.email
-                    ? "We'll email you an 8-digit code."
-                    : "We'll text you an 8-digit code. Message rates may apply.",
+                    ? "We'll email you a code."
+                    : "We'll text you a code. Message rates may apply.",
                 style: const TextStyle(fontSize: 12, color: Colors.grey),
               ),
               const SizedBox(height: 32),
@@ -335,7 +337,11 @@ class _RegistrationScreenState extends ConsumerState<RegistrationScreen> {
                             strokeWidth: 2,
                           ),
                         )
-                      : const Text('CREATE ACCOUNT'),
+                      : Text(
+                          _method == OtpMethod.email
+                              ? 'EMAIL ME A CODE'
+                              : 'TEXT ME A CODE',
+                        ),
                 ),
               ),
               const SizedBox(height: 24),

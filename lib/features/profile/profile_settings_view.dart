@@ -15,6 +15,7 @@ import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:purchases_ui_flutter/purchases_ui_flutter.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:well_check_v3/config/constants.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
@@ -49,6 +50,24 @@ class _ProfileSettingsViewState extends ConsumerState<ProfileSettingsView> {
   void initState() {
     super.initState();
     _loadAvatar();
+  }
+
+  Future<void> _openRatingPage() async {
+    final uri = Uri.parse(
+      Platform.isIOS
+          ? 'https://apps.apple.com/app/id6764582880?action=write-review'
+          : 'https://play.google.com/store/apps/details?id=com.anwiik.well_check_v3',
+    );
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (e) {
+      debugPrint('Could not open rating page: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open the app store page.')),
+        );
+      }
+    }
   }
 
   Future<void> _loadAvatar() async {
@@ -484,6 +503,11 @@ class _ProfileSettingsViewState extends ConsumerState<ProfileSettingsView> {
                   builder: (_) => const _NotificationPrefsSheet(),
                 );
               },
+            ),
+            _settingsItem(
+              icon: Icons.star_outline_rounded,
+              label: 'Rate Well-Check',
+              onTap: _openRatingPage,
             ),
             // _settingsItem(
             //   icon: Icons.description,

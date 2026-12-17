@@ -22,6 +22,7 @@ import 'package:well_check_v3/features/safety/widgets/emergency_alarm_card.dart'
 import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 
 import '../../core/data/medication_provider.dart';
+import '../auth/phone_verification_prompt.dart';
 import '../../core/notifications/push_notification_service.dart';
 
 class MonitorDashboard extends ConsumerStatefulWidget {
@@ -58,6 +59,9 @@ class _MonitorDashboardState extends ConsumerState<MonitorDashboard> {
   void initState() {
     initializeFCM();
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) askForPhoneVerification(context, ref);
+    });
   }
 
   void initializeFCM() async {

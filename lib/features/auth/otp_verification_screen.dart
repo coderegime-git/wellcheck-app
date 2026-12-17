@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -25,6 +26,7 @@ class OTPVerificationScreen extends ConsumerStatefulWidget {
   final String phone;
   final String dialCode;
   final OtpMethod method;
+  final bool allowSignup;
 
   const OTPVerificationScreen({
     super.key,
@@ -32,6 +34,7 @@ class OTPVerificationScreen extends ConsumerStatefulWidget {
     this.phone = '',
     this.dialCode = '',
     this.method = OtpMethod.email,
+    this.allowSignup = true,
   });
 
   @override
@@ -42,12 +45,91 @@ class OTPVerificationScreen extends ConsumerStatefulWidget {
 class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
   final _pinController = TextEditingController();
   bool _isLoading = false;
+  bool _isResending = false;
   final focusNode = FocusNode();
   final secureStorage = FlutterSecureStorage();
+
+  static const int _resendCooldownSeconds = 60;
+  int _resendSecondsLeft = _resendCooldownSeconds;
+  Timer? _resendTimer;
 
   int get _pinLength => 8;
 
   bool get _isSms => widget.method == OtpMethod.sms;
+
+  @override
+  void initState() {
+    super.initState();
+    _startResendTimer();
+  }
+
+  @override
+  void dispose() {
+    _resendTimer?.cancel();
+    _pinController.dispose();
+    focusNode.dispose();
+    super.dispose();
+  }
+
+  void _startResendTimer() {
+    _resendTimer?.cancel();
+    _resendSecondsLeft = _resendCooldownSeconds;
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_resendSecondsLeft <= 1) {
+        timer.cancel();
+        setState(() => _resendSecondsLeft = 0);
+      } else {
+        setState(() => _resendSecondsLeft--);
+      }
+    });
+  }
+
+  Future<void> _handleResend() async {
+    if (_isResending || _resendSecondsLeft > 0) return;
+    setState(() => _isResending = true);
+    try {
+      final authRepo = ref.read(authRepositoryProvider);
+      await authRepo.sendOtp(
+        email: _isSms ? null : widget.email,
+        phone: _isSms ? widget.phone : null,
+        allowSignup: widget.allowSignup,
+      );
+      if (!mounted) return;
+      _pinController.clear();
+      _startResendTimer();
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _isSms
+                ? 'Verification code resent to $_maskedTarget.'
+                : 'Verification code resent to ${widget.email}.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final err = e.toString().toLowerCase();
+      String msg = 'Unable to resend code. Please try again.';
+      if (err.contains('rate limit') ||
+          err.contains('over_email_send_rate_limit') ||
+          err.contains('over_sms_send_rate_limit')) {
+        msg = 'Too many attempts. Please wait a few minutes before trying again.';
+      } else if (err.contains('no address') ||
+          err.contains('socketexception')) {
+        msg = 'No internet connection. Please check your network.';
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg), backgroundColor: ShieldColors.urgentRed),
+      );
+    } finally {
+      if (mounted) setState(() => _isResending = false);
+    }
+  }
 
   String get _maskedTarget {
     if (!_isSms) return widget.email;
@@ -79,14 +161,6 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
     if (pin.length != _pinLength) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Please enter the $_pinLength-digit code')),
-      );
-      return;
-    }
-    if (pin.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please enter the pin sent to your email'),
-        ),
       );
       return;
     }
@@ -248,8 +322,9 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
     final supabase = Supabase.instance.client;
     final user = supabase.auth.currentUser;
 
-    if (user == null || user.email == null) {
-      throw Exception('Authenticated user email is unavailable.');
+    if (user == null || (user.email ?? '').trim().isEmpty) {
+      // SMS-only accounts have no email yet; skip password/biometric setup.
+      return;
     }
 
     final email = user.email!;
@@ -270,22 +345,16 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Verify Identity'), centerTitle: true),
+      appBar: AppBar(title: const Text('Enter your code'), centerTitle: true),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(24.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              _isSms ? 'Check Your Messages' : 'Check Your Email',
-              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                fontWeight: FontWeight.bold,
-                color: ShieldColors.activeTeal,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'We sent a $_pinLength-digit code to $_maskedTarget. Enter it below to secure your session.',
+              _isSms
+                  ? 'We texted a code to $_maskedTarget.'
+                  : 'We emailed a code to $_maskedTarget.',
               style: const TextStyle(color: ShieldColors.textLabel),
             ),
             const SizedBox(height: 32),
@@ -293,7 +362,7 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
               focusNode: focusNode,
               controller: _pinController,
               decoration: const InputDecoration(
-                labelText: '8-DIGIT PIN',
+                labelText: 'Code',
                 prefixIcon: Icon(Icons.password_outlined),
               ),
               keyboardType: TextInputType.number,
@@ -320,7 +389,22 @@ class _OTPVerificationScreenState extends ConsumerState<OTPVerificationScreen> {
                           strokeWidth: 2,
                         ),
                       )
-                    : const Text('VERIFY PIN'),
+                    : const Text('Continue'),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: TextButton(
+                onPressed: (_resendSecondsLeft > 0 || _isResending)
+                    ? null
+                    : _handleResend,
+                child: Text(
+                  _isResending
+                      ? 'Sending...'
+                      : _resendSecondsLeft > 0
+                      ? "Didn't get it? Send again in ${_resendSecondsLeft}s"
+                      : "Didn't get it? Send again",
+                ),
               ),
             ),
           ],

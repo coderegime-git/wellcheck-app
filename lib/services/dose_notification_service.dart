@@ -30,6 +30,13 @@ class DoseNotificationService {
   bool _ready = false;
   static const _maxPending = 60; // iOS cap is 64, leave headroom
 
+  /// Missed reminders after the dose time depend on the medication's mode:
+  /// continuous nags every minute, intermittent every 30 minutes.
+  static int _missedRepeatsFor(String reminderMode) =>
+      reminderMode == 'intermittent' ? _intermittentRepeats : _missedRepeats;
+  static int _missedIntervalFor(String reminderMode) =>
+      reminderMode == 'intermittent' ? _intermittentInterval : _missedInterval;
+
   // One id per (medication, dose of that day, repeat) so a 09:00 dose and a
   // 12:00 dose of the same medication never overwrite each other.
   int _repeatId(String medId, int doseIndex, int r) =>
@@ -173,26 +180,23 @@ class DoseNotificationService {
     //     debugPrint('[DoseSync] mark synced failed for ${d.id}: $e');
     //   }
     // }
+    // Fair-share budget: every upcoming dose (across all medications and all
+    // of their schedule times) gets an equal share of the 60 slots iOS allows,
+    // nearest doses first, so more medications or more times per day shrink
+    // every dose evenly instead of starving the ones at the end of the list.
     final scheduled = <String>[];
     var budget = _maxPending;
     for (var i = 0; i < doses.length; i++) {
       final d = doses[i];
-      // final repeats = i == 0
-      //     ? 30
-      //     : 3; // nearest dose gets 30 minutes of reminders
-      // final cost = 1 + _countdownMinutes + repeats;
-      final intermittent = d.reminderMode == 'intermittent';
-      final repeats = intermittent
-          ? _intermittentRepeats
-          : (i == 0 ? _missedRepeats : 3);
-      final missedInterval = intermittent
-          ? _intermittentInterval
-          : _missedInterval;
-      final cost = 1 + (_countdownMinutes ~/ _repeatInterval) + repeats;
-      if (cost > budget) break;
-      budget -= cost;
-
-      await _scheduleDose(
+      final repeats = _missedRepeatsFor(d.reminderMode);
+      final missedInterval = _missedIntervalFor(d.reminderMode);
+      final preMarks = _countdownMinutes ~/ _repeatInterval;
+      final desired = preMarks + repeats;
+      final dosesLeft = doses.length - i;
+      final share = budget ~/ dosesLeft;
+      final cap = share <= 0 ? 0 : (share < desired ? share : desired);
+      if (cap <= 0) break;
+      budget -= await _scheduleDose(
         medId: d.id,
         name: d.name,
         dosage: d.dosage,
@@ -201,23 +205,16 @@ class DoseNotificationService {
         mode: mode,
         repeats: repeats,
         missedInterval: missedInterval,
+        maxNotifications: cap,
       );
       scheduled.add(d.id);
-      // try {
-      //   await Supabase.instance.client
-      //       .from('medications')
-      //       .update({'is_synced': true})
-      //       .eq('id', d.id);
-      // } catch (e) {
-      //   debugPrint('[DoseSync] mark synced failed for ${d.id}: $e');
-      // }
     }
     if (scheduled.isNotEmpty) {
       try {
         final response = await Supabase.instance.client
             .from('medications')
             .update({'is_synced': true})
-            .inFilter('id', scheduled.toList())
+            .inFilter('id', scheduled.toSet().toList())
             .select();
 
         // final response = await Supabase.instance.client
@@ -359,7 +356,10 @@ class DoseNotificationService {
   //     );
   //   }
   // }
-  Future<void> _scheduleDose({
+  /// Schedules one dose using at most [maxNotifications] notifications (due
+  /// now + pre-dose marks + missed repeats) and returns how many were actually
+  /// scheduled. Marks nearest the dose win when the budget is tight.
+  Future<int> _scheduleDose({
     required String medId,
     required String name,
     required String dosage,
@@ -368,17 +368,19 @@ class DoseNotificationService {
     required AndroidScheduleMode mode,
     int repeats = _missedRepeats,
     int missedInterval = _missedInterval,
+    int maxNotifications = 99,
   }) async {
     final now = DateTime.now();
     final start = dose.subtract(const Duration(minutes: _countdownMinutes));
     final label = dosage.isEmpty ? name : '$name $dosage';
     final body = '$label • Scheduled for ${DateFormat.jm().format(dose)}';
+    var left = maxNotifications;
+    var sent = 0;
 
     // Already inside the 15-minute window and still before the dose: show now
-    if (dose.isAfter(now) && !start.isAfter(now)) {
+    if (left > 0 && dose.isAfter(now) && !start.isAfter(now)) {
       final id = _id(medId, doseIndex * 10);
-      final image = await _badgeFile(id, missed: false);
-      final left = dose.difference(now).inMilliseconds;
+      final remaining = dose.difference(now).inMilliseconds;
       final step = const Duration(minutes: _repeatInterval).inMilliseconds;
       await _plugin.show(
         id,
@@ -389,21 +391,26 @@ class DoseNotificationService {
           body: body,
           // disappears when the next reminder arrives
           timeout: Duration(
-            milliseconds: left % step == 0 ? step : left % step,
+            milliseconds: remaining % step == 0 ? step : remaining % step,
           ),
           medId: medId,
-          // imagePath: image,
         ),
         payload: medId,
       );
+      sent++;
+      left--;
     }
 
     // Reminders at 15, 10 and 5 minutes before the dose (Android and iOS)
+    final marks = <int>[];
     for (var m = _countdownMinutes; m >= 1; m -= _repeatInterval) {
+      if (dose.subtract(Duration(minutes: m)).isAfter(now)) marks.add(m);
+    }
+    marks.sort(); // nearest mark (T-5) first
+    for (final m in marks) {
+      if (left <= 0) break;
       final at = dose.subtract(Duration(minutes: m));
-      if (!at.isAfter(now)) continue;
       final id = _repeatId(medId, doseIndex, 50 + m);
-      final image = await _badgeFile(id, missed: false);
       await _plugin.zonedSchedule(
         id,
         'Medication due in $m min',
@@ -413,7 +420,6 @@ class DoseNotificationService {
           dose,
           body: body,
           medId: medId,
-          //  imagePath: image,
           timeout: const Duration(minutes: _repeatInterval),
         ),
         payload: medId,
@@ -421,37 +427,46 @@ class DoseNotificationService {
         uiLocalNotificationDateInterpretation:
             UILocalNotificationDateInterpretation.absoluteTime,
       );
+      sent++;
+      left--;
     }
 
     // Missed reminders: every [missedInterval] minutes (1 minute for
     // continuous, 30 minutes for intermittent), on both Android and iOS, and
-    // separately for each schedule time of the medication.
+    // separately for each schedule time of the medication. Only the last one
+    // scheduled is sticky, even when the budget cut the list short.
+    final missed = <({int r, DateTime at})>[];
     for (var r = 0; r < repeats; r++) {
       final at = dose.add(
         Duration(minutes: _missedGraceMinutes + r * missedInterval),
       );
-      if (!at.isAfter(now)) continue;
-      final id = _repeatId(medId, doseIndex, r);
-      final image = await _badgeFile(id, missed: true);
+      if (at.isAfter(now)) missed.add((r: r, at: at));
+    }
+    final take = missed.length < left ? missed.length : left;
+    for (var k = 0; k < take; k++) {
+      final item = missed[k];
+      final id = _repeatId(medId, doseIndex, item.r);
       await _plugin.zonedSchedule(
         id,
         'Medication missed',
         body,
-        tz.TZDateTime.from(at, tz.local),
+        tz.TZDateTime.from(item.at, tz.local),
         _details(
-          at,
+          item.at,
           body: body,
           medId: medId,
           missed: true,
-          sticky: r == repeats - 1,
-          // imagePath: image,
+          missedInterval: missedInterval,
+          sticky: k == take - 1,
         ),
         payload: medId,
         androidScheduleMode: mode,
         uiLocalNotificationDateInterpretation:
             UILocalNotificationDateInterpretation.absoluteTime,
       );
+      sent++;
     }
+    return sent;
   }
 
   tz.Location _resolveLocation(String id) {
@@ -639,6 +654,7 @@ class DoseNotificationService {
     String? medId,
     Duration? timeout,
     String? imagePath,
+    int missedInterval = _missedInterval,
   }) {
     final color = missed ? const Color(0xFFD32F2F) : const Color(0xFF00796B);
     return NotificationDetails(
@@ -658,7 +674,7 @@ class DoseNotificationService {
         autoCancel: false,
         color: color,
         subText: missed
-            ? 'Missed • reminding every $_missedInterval min'
+            ? 'Missed • reminding every $missedInterval min'
             : 'Reminder active • every $_repeatInterval min',
         //styleInformation: BigTextStyleInformation(body),
         // Remove these three lines if you don't want the countdown in the header
@@ -676,7 +692,7 @@ class DoseNotificationService {
         timeoutAfter: sticky
             ? null
             : missed
-            ? const Duration(minutes: _missedInterval).inMilliseconds
+            ? Duration(minutes: missedInterval).inMilliseconds
             : (timeout ?? const Duration(minutes: _countdownMinutes))
                   .inMilliseconds,
         category: AndroidNotificationCategory.reminder,
@@ -738,22 +754,26 @@ class DoseNotificationService {
     await init();
     final active = await _plugin.getActiveNotifications();
 
-    final missed = active.where((a) => a.title == 'Medication missed').toList()
-      ..sort((a, b) => (a.id ?? 0).compareTo(b.id ?? 0));
-
-    // remove all missed except the latest
-    for (final a in missed.take(missed.isEmpty ? 0 : missed.length - 1)) {
-      if (a.id != null) await _plugin.cancel(a.id!);
-    }
-
-    // once a missed one exists, the "due" ones are stale
-    if (missed.isNotEmpty) {
-      for (final a in active) {
-        final t = a.title ?? '';
-        if (t == 'Medication due' || t.startsWith('Medication due in')) {
-          if (a.id != null) await _plugin.cancel(a.id!);
-        }
+    // Keep only the newest visible "missed" card PER medication. Doing this
+    // globally let one medication's missed card cancel another medication's
+    // reminders (and its own next dose's due card).
+    final newestMissed = <String, int>{};
+    final stale = <int>[];
+    for (final a in active) {
+      if (a.title != 'Medication missed' || a.id == null) continue;
+      final key = a.payload ?? '';
+      final prev = newestMissed[key];
+      if (prev == null) {
+        newestMissed[key] = a.id!;
+      } else if (a.id! > prev) {
+        stale.add(prev);
+        newestMissed[key] = a.id!;
+      } else {
+        stale.add(a.id!);
       }
+    }
+    for (final id in stale) {
+      await _plugin.cancel(id);
     }
   }
 
@@ -897,8 +917,27 @@ class DoseNotificationService {
     final active = await _plugin.getActiveNotifications();
     for (final a in active) {
       final id = a.id;
-      if (a.payload == medId && id != null) await _plugin.cancel(id);
+      if (id == null) continue;
+      // Android does not expose the payload on active notifications, so fall
+      // back to the deterministic ids this medication can own.
+      if (a.payload == medId || (a.payload == null && _ownedId(medId, id))) {
+        await _plugin.cancel(id);
+      }
     }
+  }
+
+  bool _ownedId(String medId, int id) {
+    for (var d = 0; d <= _slots; d++) {
+      if (id == _id(medId, d) ||
+          id == _id(medId, 50 + d) ||
+          id == _id(medId, d * 10)) {
+        return true;
+      }
+      for (var r = 0; r <= 100; r++) {
+        if (id == _repeatId(medId, d, r)) return true;
+      }
+    }
+    return false;
   }
 
   // ---------- push payload ----------
