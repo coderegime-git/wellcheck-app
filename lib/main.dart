@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart';
+import 'package:posthog_flutter/posthog_flutter.dart';
 import 'package:purchases_flutter/models/purchases_configuration.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -62,6 +63,30 @@ Future<void> logWellEvent(
 }
 
 const String kLocationChannelId = 'well_check_location';
+
+const heycatchProjectKey = 'hck_pk_Q8pWlaJzzpPSGEOtJfu9y668668O9L2';
+
+/// Starts HeyCatch analytics. Called once at app start.
+Future<void> setupHeyCatch() async {
+  try {
+    final config = PostHogConfig(
+      'phc_oiDt6uXiBiEA2aT43SMzMAFE9D4gMVkRP3BtvYRsmHqe',
+    );
+    config.host = 'https://in.heycatch.ai';
+    await Posthog().setup(config);
+    await Posthog().register('heycatch_project_key', heycatchProjectKey);
+    await Posthog().group(groupType: 'project', groupKey: heycatchProjectKey);
+    debugPrint('[HeyCatch] setup Success');
+  } catch (e) {
+    debugPrint('[HeyCatch] setup failed: $e');
+  }
+}
+
+/// Re-registers the project key and group after an analytics reset.
+Future<void> _restoreHeyCatchProject() async {
+  await Posthog().register('heycatch_project_key', heycatchProjectKey);
+  await Posthog().group(groupType: 'project', groupKey: heycatchProjectKey);
+}
 
 @pragma('vm:entry-point')
 Future<void> backgroundOnStart(ServiceInstance service) async {
@@ -399,6 +424,7 @@ Future<void> main() async {
   } catch (e) {
     debugPrint('[DoseSync] init failed: $e');
   }
+  await setupHeyCatch();
   runApp(const ProviderScope(child: WellCheckApp()));
 
   // Everything else runs after the first frame is on screen
@@ -543,7 +569,12 @@ class _WellCheckAppState extends ConsumerState<WellCheckApp> {
 
         if (event == AuthChangeEvent.signedIn) {
           ref.invalidate(currentUserProfileProvider);
+          unawaited(_identifyInHeyCatch());
           _handleSignedIn();
+        }
+
+        if (event == AuthChangeEvent.signedOut) {
+          unawaited(_resetHeyCatch());
         }
 
         // ✅ REMOVED signedOut handler — navigation handled in _logout() directly
@@ -553,6 +584,34 @@ class _WellCheckAppState extends ConsumerState<WellCheckApp> {
     }
     // WidgetsBinding.instance.addPostFrameCallback((_){final router = ref.read(shieldRouterProvider);
     // router.go('/');});
+  }
+
+  Future<void> _identifyInHeyCatch() async {
+    try {
+      final user = Supabase.instance.client.auth.currentUser;
+      if (user == null) return;
+      final profile = await ref.read(currentUserProfileProvider.future);
+      await Posthog().identify(
+        userId: user.id,
+        userProperties: {
+          if (user.email != null && user.email!.isNotEmpty)
+            'email': user.email!,
+          if (profile?.fullName != null && profile!.fullName!.isNotEmpty)
+            'name': profile!.fullName!,
+        },
+      );
+    } catch (e) {
+      debugPrint('[HeyCatch] identify failed: $e');
+    }
+  }
+
+  Future<void> _resetHeyCatch() async {
+    try {
+      await Posthog().reset();
+      await _restoreHeyCatchProject();
+    } catch (e) {
+      debugPrint('[HeyCatch] reset failed: $e');
+    }
   }
 
   Future<void> _handleSignedIn() async {

@@ -783,11 +783,21 @@ class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> {
       return '-';
     }
 
-    if (plan == 'wellcheck_premium') {
+    if (plan == 'wellcheck_premium_yearly') {
+      return 'Premium Yearly';
+    }
+
+    if (plan == 'wellcheck_premium' || plan == 'premium_monthly') {
       return 'Premium';
     }
 
-    if (plan == 'wellcheck_basic' || plan == 'wellcheck_pro') {
+    if (plan == 'wellcheck_basic_yearly') {
+      return 'Basic Yearly';
+    }
+
+    if (plan == 'wellcheck_basic' ||
+        plan == 'wellcheck_pro' ||
+        plan == 'com.wellcheck.monthly') {
       return 'Basic';
     }
 

@@ -32,7 +32,6 @@ import '../../core/data/tools_repository.dart';
 import '../../core/navigation/shield_router.dart';
 import '../../core/notifications/push_notification_service.dart';
 import '../../main.dart';
-import '../../services/app_rating_service.dart';
 import '../../services/dose_live_activity_service.dart';
 import '../../services/dose_logging_service.dart';
 import '../../services/dose_notification_service.dart';
@@ -834,19 +833,19 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
 
       if (isRecurring) {
         DateTime nextDate = DateTime.parse(schedule['scheduled_at']).toUtc();
-        switch (recurrence) {
-          case 'daily':
-            nextDate = nextDate.add(const Duration(days: 1));
-            break;
-          case 'every_other_day':
-            nextDate = nextDate.add(const Duration(days: 2));
-            break;
-          case 'weekly':
-            final days = List<int>.from(schedule['days_of_week'] ?? []);
-            if (days.isEmpty) {
-              nextDate = nextDate.add(const Duration(days: 7));
-            } else {
-              final currentDay = nextDate.weekday % 7;
+
+        DateTime nextOccurrence(DateTime from) {
+          switch (recurrence) {
+            case 'daily':
+              return from.add(const Duration(days: 1));
+            case 'every_other_day':
+              return from.add(const Duration(days: 2));
+            case 'weekly':
+              final days = List<int>.from(schedule['days_of_week'] ?? []);
+              if (days.isEmpty) {
+                return from.add(const Duration(days: 7));
+              }
+              final currentDay = from.weekday % 7;
               int? found;
               for (final d in days) {
                 if (d > currentDay) {
@@ -855,19 +854,29 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
                 }
               }
               found ??= days.first + 7;
-              nextDate = nextDate.add(Duration(days: found - currentDay));
-            }
-            break;
-          case 'monthly':
-            nextDate = DateTime(
-              nextDate.year,
-              nextDate.month + 1,
-              nextDate.day,
-              nextDate.hour,
-              nextDate.minute,
-            );
-            break;
+              final diff = found - currentDay;
+              return from.add(Duration(days: diff > 0 ? diff : 7));
+            case 'monthly':
+              return DateTime(
+                from.year,
+                from.month + 1,
+                from.day,
+                from.hour,
+                from.minute,
+              );
+            default:
+              return from.add(const Duration(days: 1));
+          }
         }
+
+        // One click clears all missed occurrences. Jump to the first
+        // occurrence that is still in the future: today's time when it has
+        // not passed yet, otherwise the next date and time.
+        var guard = 0;
+        do {
+          nextDate = nextOccurrence(nextDate);
+          guard++;
+        } while (!nextDate.isAfter(nowUtc) && guard < 10000);
 
         await Supabase.instance.client
             .from('checkin_schedules')
@@ -986,19 +995,17 @@ class _SeniorHUDState extends ConsumerState<SeniorHUD>
       }
 
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              gpsSuccess
-                  ? '✓ Status broadcast to family!'
-                  : '✓ Status broadcast (GPS unavailable)',
+        // Full-screen confirmation, same as the other check-in flows.
+        // It also asks for the store rating after the popup closes.
+        showCheckInSuccess(context);
+        if (!gpsSuccess) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Status broadcast (GPS unavailable)'),
+              backgroundColor: Colors.orange,
             ),
-            backgroundColor: gpsSuccess
-                ? ShieldColors.safeZoneGreen
-                : Colors.orange,
-          ),
-        );
-        unawaited(AppRatingService.onSuccessfulCheckIn());
+          );
+        }
       }
     } catch (e) {
       print(e.toString());
@@ -3744,19 +3751,19 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 
       if (isRecurring) {
         DateTime nextDate = DateTime.parse(schedule['scheduled_at']).toUtc();
-        switch (recurrence) {
-          case 'daily':
-            nextDate = nextDate.add(const Duration(days: 1));
-            break;
-          case 'every_other_day':
-            nextDate = nextDate.add(const Duration(days: 2));
-            break;
-          case 'weekly':
-            final days = List<int>.from(schedule['days_of_week'] ?? []);
-            if (days.isEmpty) {
-              nextDate = nextDate.add(const Duration(days: 7));
-            } else {
-              final currentDay = nextDate.weekday % 7;
+
+        DateTime nextOccurrence(DateTime from) {
+          switch (recurrence) {
+            case 'daily':
+              return from.add(const Duration(days: 1));
+            case 'every_other_day':
+              return from.add(const Duration(days: 2));
+            case 'weekly':
+              final days = List<int>.from(schedule['days_of_week'] ?? []);
+              if (days.isEmpty) {
+                return from.add(const Duration(days: 7));
+              }
+              final currentDay = from.weekday % 7;
               int? found;
               for (final d in days) {
                 if (d > currentDay) {
@@ -3765,19 +3772,29 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                 }
               }
               found ??= days.first + 7;
-              nextDate = nextDate.add(Duration(days: found - currentDay));
-            }
-            break;
-          case 'monthly':
-            nextDate = DateTime(
-              nextDate.year,
-              nextDate.month + 1,
-              nextDate.day,
-              nextDate.hour,
-              nextDate.minute,
-            );
-            break;
+              final diff = found - currentDay;
+              return from.add(Duration(days: diff > 0 ? diff : 7));
+            case 'monthly':
+              return DateTime(
+                from.year,
+                from.month + 1,
+                from.day,
+                from.hour,
+                from.minute,
+              );
+            default:
+              return from.add(const Duration(days: 1));
+          }
         }
+
+        // One click clears all missed occurrences. Jump to the first
+        // occurrence that is still in the future: today's time when it has
+        // not passed yet, otherwise the next date and time.
+        var guard = 0;
+        do {
+          nextDate = nextOccurrence(nextDate);
+          guard++;
+        } while (!nextDate.isAfter(nowUtc) && guard < 10000);
 
         await Supabase.instance.client
             .from('checkin_schedules')

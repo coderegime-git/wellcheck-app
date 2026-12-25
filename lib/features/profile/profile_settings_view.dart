@@ -468,7 +468,9 @@ class _ProfileSettingsViewState extends ConsumerState<ProfileSettingsView> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      Supabase.instance.client.auth.currentUser?.email ?? '',
+                      Supabase.instance.client.auth.currentUser?.email ??
+                          Supabase.instance.client.auth.currentUser?.phone ??
+                          '',
                       style: TextStyle(
                         color: Colors.grey.shade600,
                         fontSize: 13,

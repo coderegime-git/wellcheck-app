@@ -12,13 +12,13 @@ import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/data/safety_repository.dart';
 import 'package:well_check_v3/core/data/calendar_provider.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
+import 'package:well_check_v3/features/dashboard/widgets/check_in_success.dart';
 import 'package:well_check_v3/features/dashboard/widgets/shield_member_card.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:intl/intl.dart';
 
 import '../../main.dart';
-import '../../services/app_rating_service.dart';
 import '../safety/services/location_service.dart';
 import '../safety/services/pulse_service.dart';
 
@@ -1749,16 +1749,9 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                         .eq('id', widget.scheduleId);
                     if (!mounted) return;
 
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          !isWithin5MinEarly
-                              ? "Manual check-in completed"
-                              : "Scheduled check-in completed",
-                        ),
-                      ),
-                    );
-                    unawaited(AppRatingService.onSuccessfulCheckIn());
+                    // Full-screen confirmation, same as the other dashboards.
+                    // It also asks for the store rating after the popup closes.
+                    showCheckInSuccess(context);
                     final safety = ref.invalidate(safetyRepositoryProvider);
 
                     final profile = await ref.read(

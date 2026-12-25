@@ -369,7 +369,7 @@ class _ContactVerificationScreenState
           if (national.isEmpty) return 'Please enter your phone number';
           if (national.length < 6) return 'Please enter a valid phone number';
           if (_dialCode == '+1' &&
-              !RegExp(r'^[6-9]\d{9}$').hasMatch(national)) {
+              !RegExp(r'^\d{10}$').hasMatch(national)) {
             return 'Enter a valid 10-digit mobile number';
           }
           if (_fieldError != null) return _fieldError;

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
+import 'package:posthog_flutter/posthog_flutter.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -34,6 +35,7 @@ import 'package:well_check_v3/features/tools/sync_calendar_screen.dart';
 import 'package:well_check_v3/features/tools/safe_zone_screen.dart';
 
 import '../../config/constants.dart';
+import '../../config/rc_config.dart';
 import '../../features/auth/splash_screen.dart';
 import '../../features/auth/wellcheck_paywall_screen.dart';
 import '../../features/safety/services/pulse_service.dart';
@@ -78,7 +80,7 @@ GoRouter shieldRouter(Ref ref) {
 
   return GoRouter(
     navigatorKey: rootNavigatorKey,
-    observers: [_SplashRemoveObserver()],
+    observers: [_SplashRemoveObserver(), PosthogObserver()],
     //  initialLocation: '/splash',
     initialLocation: '/',
     // observers: <NavigatorObserver>[
@@ -293,9 +295,9 @@ GoRouter shieldRouter(Ref ref) {
               if (profile == null || profile['full_name'] == null) {
                 return null;
               }
-              await Purchases.logIn(userId);
+              final loginResult = await Purchases.logIn(userId);
 
-              final customerInfo = await Purchases.getCustomerInfo();
+              final customerInfo = loginResult.customerInfo;
 
               print('CustomerInfo: $customerInfo');
               debugPrint(
@@ -310,16 +312,9 @@ GoRouter shieldRouter(Ref ref) {
 
               debugPrint('PRO ENTITLEMENT: $pro');
               debugPrint('PRO IS ACTIVE: ${pro?.isActive}');
-              final hasSubscription =
-                  customerInfo.entitlements.active.containsKey(
-                    'WellCheck Pro',
-                  ) ||
-                  customerInfo.entitlements.active.containsKey(
-                    'WellCheck Premium',
-                  ) ||
-                  customerInfo.entitlements.active.containsKey(
-                    'Well Check Premium',
-                  );
+              final hasSubscription = RCConfig.hasActiveSubscription(
+                customerInfo,
+              );
 
               if (!hasSubscription) {
                 return '/paywall';
@@ -336,16 +331,26 @@ GoRouter shieldRouter(Ref ref) {
     routes: [
       GoRoute(
         path: '/splash',
+        name: 'Splash',
         builder: (context, state) {
           return const SplashScreen();
         },
       ),
-      GoRoute(path: '/', builder: (context, state) => const WelcomeScreen()),
+      GoRoute(
+        path: '/',
+        name: 'Welcome',
+        builder: (context, state) => const WelcomeScreen(),
+      ),
       GoRoute(
         path: '/register',
+        name: 'Register',
         builder: (context, state) => const RegistrationScreen(),
       ),
-      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(
+        path: '/login',
+        name: 'Login',
+        builder: (context, state) => const LoginScreen(),
+      ),
       // GoRoute(
       //   path: '/otp',
       //   builder: (context, state) {
@@ -355,6 +360,7 @@ GoRouter shieldRouter(Ref ref) {
       // ),
       GoRoute(
         path: '/otp',
+        name: 'OtpVerification',
         builder: (context, state) {
           final q = state.uri.queryParameters;
           final method = q['method'] == 'sms' ? OtpMethod.sms : OtpMethod.email;
@@ -369,23 +375,28 @@ GoRouter shieldRouter(Ref ref) {
       ),
       GoRoute(
         path: '/role-selection',
+        name: 'RoleSelection',
         builder: (context, state) => const RoleSelectionScreen(),
       ),
 
       GoRoute(
         path: '/referral-details',
+        name: 'ReferralDetails',
         builder: (context, state) => const ReferralDetailsScreen(),
       ),
       GoRoute(
         path: '/join-with-code',
+        name: 'JoinWithCode',
         builder: (context, state) => const JoinWithCodeScreen(),
       ),
       GoRoute(
         path: '/profile-setup',
+        name: 'ProfileSetup',
         builder: (context, state) => const ProfileSetupScreen(),
       ),
       GoRoute(
         path: '/verify-contact',
+        name: 'VerifyContact',
         builder: (context, state) {
           final q = state.uri.queryParameters;
           final type = q['type'] == 'email'
@@ -404,6 +415,7 @@ GoRouter shieldRouter(Ref ref) {
       ),
       GoRoute(
         path: '/safe-zone-config',
+        name: 'SafeZoneConfig',
         builder: (context, state) {
           final isEdit = state.extra as bool? ?? false;
           return SafeZoneConfigScreen(fromLeader: isEdit);
@@ -411,23 +423,28 @@ GoRouter shieldRouter(Ref ref) {
       ),
       GoRoute(
         path: '/paywall',
+        name: 'Paywall',
         builder: (context, state) => const WellCheckPaywallScreen(),
       ),
       GoRoute(
         path: '/sync-calendar',
+        name: 'SyncCalendar',
         builder: (context, state) => const SyncCalendarScreen(),
       ),
       GoRoute(
         path: '/admin-dashboard',
+        name: 'AdminDashboard',
         builder: (context, state) => const AdminDashboardScreen(),
       ),
       GoRoute(
         path: '/add-safe-zone',
+        name: 'AddSafeZone',
         builder: (context, state) =>
             SafeZoneScreen(existingZone: state.extra as Map<String, dynamic>?),
       ),
       GoRoute(
         path: '/dashboard',
+        name: 'Dashboard',
         builder: (context, state) {
           return BiometricGateScreen(
             child: UpdateCheckGate(

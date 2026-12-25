@@ -1558,6 +1558,10 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
       const repeatCutoff = new Date(now.getTime() - REPEAT_GAP_MS)
         .toISOString();
 
+      const missedLookbackCutoff = new Date(
+        now.getTime() - MISSED_NAG_LOOKBACK_MS,
+      ).toISOString();
+
       const { data: missedLogs, error: missedLogsErr } = await supabase
         .from("dose_logs")
         .select(
@@ -1566,6 +1570,7 @@ export async function runMedicationCron(supabase: Supabase): Promise<Response> {
         .eq("status", "missed")
         .eq("nag_active", true)
         .is("taken_at", null)
+        .gte("scheduled_at", missedLookbackCutoff)
         .lte("scheduled_at", now.toISOString())
         .or(`last_alerted_at.is.null,last_alerted_at.lte.${repeatCutoff}`)
         .order("scheduled_at", { ascending: true })

@@ -13,6 +13,7 @@ import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:purchases_ui_flutter/purchases_ui_flutter.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../config/rc_config.dart';
 import '../../core/data/referral_repository.dart';
 import '../../core/navigation/shield_router.dart';
 import '../../core/notifications/push_notification_service.dart';
@@ -112,9 +113,15 @@ class _WellCheckPaywallScreenState
         throw Exception('Purchases not configured yet');
       }
       final offerings = await Purchases.getOfferings();
+      final annualOffering = offerings.all[RCConfig.offeringAnnualRollout];
+      final offering =
+          (annualOffering != null &&
+              annualOffering.availablePackages.isNotEmpty)
+          ? annualOffering
+          : offerings.current;
 
-      print("Current offering: ${offerings.current?.identifier}");
-      print("Available packages: ${offerings.current?.availablePackages}");
+      print("Current offering: ${offering?.identifier}");
+      print("Available packages: ${offering?.availablePackages}");
 
       final supabase = Supabase.instance.client;
       final userId = supabase.auth.currentUser?.id;
@@ -128,7 +135,7 @@ class _WellCheckPaywallScreenState
       await Purchases.logIn(userId);
 
       final result = await RevenueCatUI.presentPaywall(
-        offering: offerings.current,
+        offering: offering,
         displayCloseButton: false,
         customVariables: {},
         presentationConfiguration: PaywallPresentationConfiguration(
@@ -151,9 +158,7 @@ class _WellCheckPaywallScreenState
       var customerInfo = await Purchases.getCustomerInfo();
       print("customerInfocustomerInfo1223");
       print(customerInfo);
-      var hasSubscription =
-          customerInfo.entitlements.active.containsKey('WellCheck Pro') ||
-          customerInfo.entitlements.active.containsKey('WellCheck Premium');
+      var hasSubscription = RCConfig.hasActiveSubscription(customerInfo);
       if (!hasSubscription) {
         try {
           debugPrint('[RC] No entitlement. Trying restore...');
@@ -161,9 +166,7 @@ class _WellCheckPaywallScreenState
           customerInfo = await Purchases.restorePurchases();
           print("customerInfocustomerInfo");
           print(customerInfo);
-          hasSubscription =
-              customerInfo.entitlements.active.containsKey('WellCheck Pro') ||
-              customerInfo.entitlements.active.containsKey('WellCheck Premium');
+          hasSubscription = RCConfig.hasActiveSubscription(customerInfo);
 
           debugPrint(
             '[RC] Active entitlements after restore: '
@@ -292,24 +295,10 @@ class _WellCheckPaywallScreenState
                 // Get purchased product/plan
                 // ---------------------------------------------------
                 await ReferralRepository().associateReferral(userId: userId);
-                double? planPrice;
-                String? planId;
-
-                if (customerInfo.entitlements.active.containsKey(
-                  'WellCheck Pro',
-                )) {
-                  planId = 'wellcheck_pro';
-
-                  // Change this if your actual Pro price is different.
-                  planPrice = 5.99;
-                } else if (customerInfo.entitlements.active.containsKey(
-                  'WellCheck Premium',
-                )) {
-                  planId = 'wellcheck_premium';
-
-                  // Change this if your actual Premium price is different.
-                  planPrice = 7.99;
-                }
+                final planId = RCConfig.commissionPlanId(customerInfo);
+                final planPrice = planId == null
+                    ? null
+                    : await _planPriceFor(planId, offering);
 
                 if (planId != null && planPrice != null) {
                   debugPrint(
@@ -399,6 +388,48 @@ class _WellCheckPaywallScreenState
       debugPrint(stackTrace.toString());
       _handleFailure();
     }
+  }
+
+  /// Store price for the purchased plan. Uses the RevenueCat package price
+  /// when possible so old and new plans both get the right amount.
+  Future<double?> _planPriceFor(String planId, Offering? offering) async {
+    try {
+      double? fromOffering(Offering? o) {
+        if (o == null) return null;
+        for (final p in o.availablePackages) {
+          if (p.storeProduct.identifier == planId) {
+            return p.storeProduct.price;
+          }
+        }
+        return null;
+      }
+
+      final direct = fromOffering(offering);
+      if (direct != null) return direct;
+
+      final offerings = await Purchases.getOfferings();
+      final annual = offerings.all[RCConfig.offeringAnnualRollout];
+      return fromOffering(annual ?? offerings.current);
+    } catch (e) {
+      debugPrint('[Referral] Price lookup failed: $e');
+    }
+
+    // Fallbacks when the store price is not available.
+    switch (planId) {
+      case RCConfig.planWellCheckPro:
+        return 5.99;
+      case RCConfig.planWellCheckPremium:
+        return 7.99;
+      case RCConfig.productPremiumMonthly:
+        return 799;
+      case RCConfig.productBasicMonthly:
+        return 599;
+      case RCConfig.productPremiumYearly:
+        return 7900;
+      case RCConfig.productBasicYearly:
+        return 5900;
+    }
+    return null;
   }
 
   bool _isRecentPurchase(CustomerInfo customerInfo) {

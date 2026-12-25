@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
+import '../../config/rc_config.dart';
 import '../../features/safety/services/purchase_services.dart';
 
 // ── State ──────────────────────────────────────────────────────────────────
@@ -10,11 +11,7 @@ class SubscriptionState {
 
   const SubscriptionState({this.customerInfo, this.isLoading = true});
 
-  bool get isWellCheckPro =>
-      (customerInfo?.entitlements.active.containsKey('WellCheck Pro') ??
-          false) ||
-      (customerInfo?.entitlements.active.containsKey('WellCheck Premium') ??
-          false);
+  bool get isWellCheckPro => RCConfig.hasActiveSubscription(customerInfo);
 
   SubscriptionState copyWith({CustomerInfo? customerInfo, bool? isLoading}) {
     return SubscriptionState(

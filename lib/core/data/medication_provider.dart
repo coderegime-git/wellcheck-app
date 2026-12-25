@@ -52,11 +52,11 @@ class Medication {
 
   factory Medication.fromJson(Map<String, dynamic> json) {
     return Medication(
-      id: json['id'] as String,
-      assignedTo: json['assigned_to'] as String,
-      assignedName: json['assigned_name'] as String,
-      medicationName: json['medication_name'] as String,
-      dosage: json['dosage'] as String,
+      id: (json['id'] ?? '').toString(),
+      assignedTo: (json['assigned_to'] ?? '').toString(),
+      assignedName: (json['assigned_name'] ?? '').toString(),
+      medicationName: (json['medication_name'] ?? '').toString(),
+      dosage: (json['dosage'] ?? '').toString(),
       frequency: json['frequency'] as String? ?? 'Daily',
       instructions: json['instructions'] as String?,
       doctor: json['doctor'] as String?,
@@ -73,7 +73,7 @@ class Medication {
       scheduledAt: json['scheduled_at'] != null
           ? DateTime.tryParse(json['scheduled_at'].toString())
           : null,
-      reminderMode: json['reminder_mode'] as String? ?? 'continuous',
+      reminderMode: (json['reminder_mode'] ?? 'continuous').toString(),
     );
   }
 
@@ -358,18 +358,20 @@ class DoseLog {
 
   factory DoseLog.fromJson(Map<String, dynamic> json) {
     return DoseLog(
-      id: json['id'] as String,
-      medicationId: json['medication_id'] as String,
-      userId: json['user_id'] as String,
-      familyId: json['family_id'] as String,
-      scheduledAt: DateTime.parse(json['scheduled_at'] as String),
+      id: (json['id'] ?? '').toString(),
+      medicationId: (json['medication_id'] ?? '').toString(),
+      userId: (json['user_id'] ?? '').toString(),
+      familyId: (json['family_id'] ?? '').toString(),
+      scheduledAt: json['scheduled_at'] != null
+          ? DateTime.tryParse(json['scheduled_at'].toString())
+          : null,
       // scheduledAt: json['scheduled_at'] == null
       //     ? null
       //     : DateTime.parse(json['scheduled_at'].toString()),
       takenAt: json['taken_at'] != null
           ? DateTime.parse(json['taken_at'] as String)
           : null,
-      status: json['status'] as String,
+      status: (json['status'] ?? '').toString(),
       notes: json['notes'] as String?,
       reason: json['reason'] as String?,
       acknowledgedAt: json['acknowledged_at'] == null
@@ -388,21 +390,24 @@ Stream<List<Medication>> familyMedications(Ref ref) async* {
   }
 
   final supabase = Supabase.instance.client;
-  yield* supabase
+  final stream = supabase
       .from('medications')
       .stream(primaryKey: ['id'])
       .eq('family_id', profile.familyId)
-      .order('created_at', ascending: false)
-      .map((events) {
-        try {
-          print("events");
-          print(events);
-          return events.map((e) => Medication.fromJson(e)).toList();
-        } catch (err) {
-          debugPrint('[MedicationProvider] Parse error: $err');
-          return <Medication>[];
-        }
-      });
+      .order('created_at', ascending: false);
+  final List<Medication> lastGood = [];
+  await for (final events in stream) {
+    try {
+      final parsed = events.map((e) => Medication.fromJson(e)).toList();
+      lastGood
+        ..clear()
+        ..addAll(parsed);
+      yield parsed;
+    } catch (err) {
+      debugPrint('[MedicationProvider] Parse error: $err');
+      yield List<Medication>.from(lastGood);
+    }
+  }
 }
 
 @riverpod
@@ -414,13 +419,24 @@ Stream<List<DoseLog>> allDoseLogs(Ref ref) async* {
   }
 
   final supabase = Supabase.instance.client;
-
-  yield* supabase
+  final stream = supabase
       .from('dose_logs')
       .stream(primaryKey: ['id'])
       .eq('family_id', profile.familyId)
-      .order('scheduled_at', ascending: false)
-      .map((events) => events.map((e) => DoseLog.fromJson(e)).toList());
+      .order('scheduled_at', ascending: false);
+  final List<DoseLog> lastGood = [];
+  await for (final events in stream) {
+    try {
+      final parsed = events.map((e) => DoseLog.fromJson(e)).toList();
+      lastGood
+        ..clear()
+        ..addAll(parsed);
+      yield parsed;
+    } catch (err) {
+      debugPrint('[DoseLogProvider] Parse error: $err');
+      yield List<DoseLog>.from(lastGood);
+    }
+  }
 }
 
 final allDoseLogsProvider = StreamProvider<List<DoseLog>>((ref) {
@@ -429,7 +445,14 @@ final allDoseLogsProvider = StreamProvider<List<DoseLog>>((ref) {
   return supabase
       .from('dose_logs')
       .stream(primaryKey: ['id'])
-      .map((data) => data.map((e) => DoseLog.fromJson(e)).toList());
+      .map((data) {
+        try {
+          return data.map((e) => DoseLog.fromJson(e)).toList();
+        } catch (err) {
+          debugPrint('[AllDoseLogsProvider] Parse error: $err');
+          return <DoseLog>[];
+        }
+      });
 });
 final allMedicationHistoryProvider =
     FutureProvider.family<List<Map<String, dynamic>>, String>((

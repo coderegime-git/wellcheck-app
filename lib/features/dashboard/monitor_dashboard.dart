@@ -199,7 +199,8 @@ class _MonitorDashboardState extends ConsumerState<MonitorDashboard> {
                     body: {
                       "target_user_id": targetUserId,
                       "title": "Emergency Alert",
-                      "body": "${profile.fullName} triggered an emergency alert",
+                      "body":
+                          "${profile.fullName} triggered an emergency alert",
                       "action": "emergency",
                       "sound": "sos_sound",
                     },
@@ -682,89 +683,88 @@ class _MonitorDashboardState extends ConsumerState<MonitorDashboard> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   // Alert Banner Stream
-                                  StreamBuilder<List<Map<String, dynamic>>>(
-                                    stream: safetyRepo.streamFamilyEvents(
-                                      profile.familyId,
-                                    ),
-                                    builder: (context, snapshot) {
-                                      final events = snapshot.data ?? [];
-                                      final recentSos = events
-                                          .where(
-                                            (e) => e['event_type'] == 'sos',
-                                          )
-                                          .toList();
-
-                                      if (recentSos.isEmpty) {
-                                        return const SizedBox.shrink();
-                                      }
-                                      print(recentSos);
-                                      print("recentSos");
-                                      return Container(
-                                        margin: const EdgeInsets.only(
-                                          bottom: 32,
-                                        ),
-                                        padding: const EdgeInsets.all(16),
-                                        decoration: BoxDecoration(
-                                          color: ShieldColors.urgentRed
-                                              .withValues(alpha: 0.1),
-                                          borderRadius:
-                                              ShieldDesign.roundedTwelve,
-                                          border: Border.all(
-                                            color: ShieldColors.urgentRed
-                                                .withValues(alpha: 0.3),
-                                          ),
-                                        ),
-                                        child: Column(
-                                          children: [
-                                            Text(
-                                              'ACTIVE ALERT: Immediate Attention Required',
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .bodyMedium
-                                                  ?.copyWith(
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
-                                            ),
-                                            SizedBox(height: 5),
-                                            Row(
-                                              children: [
-                                                const Icon(
-                                                  Icons
-                                                      .notifications_active_outlined,
-                                                  color: ShieldColors.urgentRed,
-                                                  size: 20,
-                                                ),
-                                                const SizedBox(width: 12),
-                                                Expanded(
-                                                  child: Text(
-                                                    (recentSos.first['user_name'] ??
-                                                                '')
-                                                            .toString()
-                                                            .trim()
-                                                            .isNotEmpty
-                                                        ? '${recentSos.first['user_name']} triggered an emergency alert'
-                                                        : 'Someone triggered an emergency alert',
-                                                    style: Theme.of(context)
-                                                        .textTheme
-                                                        .bodyMedium
-                                                        ?.copyWith(
-                                                          fontSize: 14,
-                                                          color: ShieldColors
-                                                              .urgentRed,
-                                                          fontWeight:
-                                                              FontWeight.bold,
-                                                        ),
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ],
-                                        ),
-                                      );
-                                    },
-                                  ),
-
+                                  // StreamBuilder<List<Map<String, dynamic>>>(
+                                  //   stream: safetyRepo.streamFamilyEvents(
+                                  //     profile.familyId,
+                                  //   ),
+                                  //   builder: (context, snapshot) {
+                                  //     final events = snapshot.data ?? [];
+                                  //     final recentSos = events
+                                  //         .where(
+                                  //           (e) => e['event_type'] == 'sos',
+                                  //         )
+                                  //         .toList();
+                                  //
+                                  //     if (recentSos.isEmpty) {
+                                  //       return const SizedBox.shrink();
+                                  //     }
+                                  //     print(recentSos);
+                                  //     print("recentSos");
+                                  //     return Container(
+                                  //       margin: const EdgeInsets.only(
+                                  //         bottom: 32,
+                                  //       ),
+                                  //       padding: const EdgeInsets.all(16),
+                                  //       decoration: BoxDecoration(
+                                  //         color: ShieldColors.urgentRed
+                                  //             .withValues(alpha: 0.1),
+                                  //         borderRadius:
+                                  //             ShieldDesign.roundedTwelve,
+                                  //         border: Border.all(
+                                  //           color: ShieldColors.urgentRed
+                                  //               .withValues(alpha: 0.3),
+                                  //         ),
+                                  //       ),
+                                  //       child: Column(
+                                  //         children: [
+                                  //           Text(
+                                  //             'ACTIVE ALERT: Immediate Attention Required',
+                                  //             style: Theme.of(context)
+                                  //                 .textTheme
+                                  //                 .bodyMedium
+                                  //                 ?.copyWith(
+                                  //                   fontSize: 12,
+                                  //                   fontWeight: FontWeight.bold,
+                                  //                 ),
+                                  //           ),
+                                  //           SizedBox(height: 5),
+                                  //           Row(
+                                  //             children: [
+                                  //               const Icon(
+                                  //                 Icons
+                                  //                     .notifications_active_outlined,
+                                  //                 color: ShieldColors.urgentRed,
+                                  //                 size: 20,
+                                  //               ),
+                                  //               const SizedBox(width: 12),
+                                  //               Expanded(
+                                  //                 child: Text(
+                                  //                   (recentSos.first['user_name'] ??
+                                  //                               '')
+                                  //                           .toString()
+                                  //                           .trim()
+                                  //                           .isNotEmpty
+                                  //                       ? '${recentSos.first['user_name']} triggered an emergency alert'
+                                  //                       : 'Someone triggered an emergency alert',
+                                  //                   style: Theme.of(context)
+                                  //                       .textTheme
+                                  //                       .bodyMedium
+                                  //                       ?.copyWith(
+                                  //                         fontSize: 14,
+                                  //                         color: ShieldColors
+                                  //                             .urgentRed,
+                                  //                         fontWeight:
+                                  //                             FontWeight.bold,
+                                  //                       ),
+                                  //                 ),
+                                  //               ),
+                                  //             ],
+                                  //           ),
+                                  //         ],
+                                  //       ),
+                                  //     );
+                                  //   },
+                                  // ),
                                   const EmergencyAlarmCard(),
                                   const PendingActionsCard(),
 
@@ -1489,8 +1489,8 @@ class _MonitorDashboardState extends ConsumerState<MonitorDashboard> {
                             child: Text(
                               _sosCountdownActive
                                   ? (_sosCountdown > 0
-                                      ? 'CANCEL ($_sosCountdown)'
-                                      : 'TRIGGERING...')
+                                        ? 'CANCEL ($_sosCountdown)'
+                                        : 'TRIGGERING...')
                                   : 'EMERGENCY',
                               style: const TextStyle(
                                 fontWeight: FontWeight.bold,
@@ -1836,26 +1836,28 @@ class _LiveMemberCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // family_members.id is the row id; well_events and health_vitals store
+    // the auth user id, so all member streams must use user_id.
+    final authUserId = member['user_id'] as String;
     return StreamBuilder<List<Map<String, dynamic>>>(
-      stream: safetyRepo.streamMemberVitals(currentUserId),
+      stream: safetyRepo.streamMemberVitals(authUserId),
       builder: (context, vitalsSnapshot) {
         final vitals = vitalsSnapshot.data ?? [];
 
         return StreamBuilder<List<Map<String, dynamic>>>(
-          stream: safetyRepo.streamMemberEvents(currentUserId),
-          // use userId not authUserId
+          stream: safetyRepo.streamMemberEvents(authUserId),
           builder: (context, eventsSnapshot) {
             final allEvents = eventsSnapshot.data ?? <Map<String, dynamic>>[];
             final checkInCount = allEvents
                 .where((e) => e['event_type'] == 'check_in')
                 .length;
             return StreamBuilder<Map<String, dynamic>?>(
-              stream: safetyRepo.streamMemberLatestEvent(member['id']),
+              stream: safetyRepo.streamMemberLatestEvent(authUserId),
               builder: (context, snapshot) {
                 final lastEvent = snapshot.data;
                 final role = member['role'] as String;
                 final realName = member['full_name'] ?? 'Family Member';
-                final isMe = member['id'] == currentUserId;
+                final isMe = authUserId == currentUserId;
 
                 String displayName = isMe ? '$realName (You)' : realName;
                 IconData statusIcon = Icons.radio_button_unchecked;
@@ -2569,6 +2571,99 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
     }
   }
 
+  Future<void> _resolveDueSchedules(String userId) async {
+    final nowUtc = DateTime.now().toUtc();
+
+    final dueSchedules = await Supabase.instance.client
+        .from('checkin_schedules')
+        .select()
+        .eq('assigned_user_id', userId)
+        .eq('is_active', true)
+        .eq('is_completed', false)
+        .lte('scheduled_at', nowUtc.toIso8601String());
+
+    for (final schedule in dueSchedules) {
+      final recurrence = schedule['recurrence'] as String?;
+      final isRecurring =
+          recurrence == 'daily' ||
+          recurrence == 'every_other_day' ||
+          recurrence == 'weekly' ||
+          recurrence == 'monthly';
+
+      if (isRecurring) {
+        DateTime nextDate = DateTime.parse(schedule['scheduled_at']).toUtc();
+
+        DateTime nextOccurrence(DateTime from) {
+          switch (recurrence) {
+            case 'daily':
+              return from.add(const Duration(days: 1));
+            case 'every_other_day':
+              return from.add(const Duration(days: 2));
+            case 'weekly':
+              final days = List<int>.from(schedule['days_of_week'] ?? []);
+              if (days.isEmpty) {
+                return from.add(const Duration(days: 7));
+              }
+              final currentDay = from.weekday % 7;
+              int? found;
+              for (final d in days) {
+                if (d > currentDay) {
+                  found = d;
+                  break;
+                }
+              }
+              found ??= days.first + 7;
+              final diff = found - currentDay;
+              return from.add(Duration(days: diff > 0 ? diff : 7));
+            case 'monthly':
+              return DateTime(
+                from.year,
+                from.month + 1,
+                from.day,
+                from.hour,
+                from.minute,
+              );
+            default:
+              return from.add(const Duration(days: 1));
+          }
+        }
+
+        // One click clears all missed occurrences. Jump to the first
+        // occurrence that is still in the future: today's time when it has
+        // not passed yet, otherwise the next date and time.
+        var guard = 0;
+        do {
+          nextDate = nextOccurrence(nextDate);
+          guard++;
+        } while (!nextDate.isAfter(nowUtc) && guard < 10000);
+
+        await Supabase.instance.client
+            .from('checkin_schedules')
+            .update({
+              'status': 'pending',
+              'completed_at': DateTime.now().toIso8601String(),
+              'scheduled_at': nextDate.toIso8601String(),
+              'reminder_sent': false,
+              'reminder_sent_at': null,
+              'missed_alert_sent': false,
+              'missed_alert_sent_at': null,
+              'last_emergency_alert_at': null,
+            })
+            .eq('id', schedule['id']);
+      } else {
+        await Supabase.instance.client
+            .from('checkin_schedules')
+            .update({
+              'is_completed': true,
+              'completed_at': DateTime.now().toIso8601String(),
+              'status': 'completed',
+              'last_emergency_alert_at': null,
+            })
+            .eq('id', schedule['id']);
+      }
+    }
+  }
+
   Future<bool?> _showCheckinDialog() async {
     final result = await showDialog(
       context: context,
@@ -2905,6 +3000,9 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                       // ❌ DELETE the old `final schedule = ...` fetch here — REMOVE IT
                       // ❌ DELETE the second `fullSchedule` fetch inside if(isRecurring) — REMOVE IT
 
+                      // One click clears all missed schedules for this user.
+                      await _resolveDueSchedules(widget.assignedUserId);
+
                       DateTime? nextDate;
 
                       if (isRecurring) {
@@ -2914,6 +3012,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                         // Roll forward until the next occurrence is in the
                         // future, so a late check-in never leaves a schedule
                         // pointing at a time that already passed.
+                        var guard = 0;
                         do {
                           switch (recurrence) {
                             // continues below...
@@ -2946,8 +3045,9 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 
                                 found ??= days.first + 7;
 
+                                final diff = found - currentDay;
                                 next = next.add(
-                                  Duration(days: found - currentDay),
+                                  Duration(days: diff > 0 ? diff : 7),
                                 );
                               }
 
@@ -2963,7 +3063,8 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                               );
                               break;
                           }
-                        } while (next.isBefore(nowUtc));
+                          guard++;
+                        } while (!next.isAfter(nowUtc) && guard < 10000);
                         nextDate = next;
                       }
 

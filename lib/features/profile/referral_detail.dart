@@ -976,10 +976,18 @@ class _ReferralDetailsScreenState extends ConsumerState<ReferralDetailsScreen> {
             : '?';
         final commission = _getCommissionForReferral(referral);
 
-        final planId = commission?['plan_id']?.toString() == "wellcheck_pro"
+        final rawPlan = commission?['plan_id']?.toString();
+        final planId = (rawPlan == "wellcheck_basic_yearly")
+            ? "Basic Yearly"
+            : (rawPlan == "wellcheck_pro" ||
+                    rawPlan == "com.wellcheck.monthly")
             ? "Basic"
-            : commission?['plan_id']?.toString() == "wellcheck_premium"
-            ? "Premium"
+            : (rawPlan == "wellcheck_premium" ||
+                    rawPlan == "premium_monthly" ||
+                    rawPlan == "wellcheck_premium_yearly")
+            ? (rawPlan == "wellcheck_premium_yearly"
+                ? "Premium Yearly"
+                : "Premium")
             : "";
 
         final paymentStatus = commission?['status']?.toString().toLowerCase();

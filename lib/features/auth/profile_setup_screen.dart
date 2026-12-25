@@ -3,12 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:posthog_flutter/posthog_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/data/phone_utils.dart';
-import 'package:well_check_v3/core/data/health_repository.dart';
 import 'package:well_check_v3/core/data/medication_provider.dart';
 import 'package:well_check_v3/core/notifications/medication_notification_service.dart';
 import 'package:geolocator/geolocator.dart';
@@ -154,6 +154,15 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
         await supabase.from('profiles').update(profileUpdate).eq('id', userId);
       }
 
+      // Completed sign-up business outcome for analytics.
+      if (isNewUser) {
+        try {
+          await Posthog().capture(eventName: 'signup_completed');
+        } catch (e) {
+          debugPrint('[HeyCatch] capture failed: $e');
+        }
+      }
+
       // Invalidate to fetch fresh names
       ref.invalidate(currentUserProfileProvider);
 
@@ -168,27 +177,11 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
         debugPrint('[ProfileSetup] Location permission request failed: $e');
       }
 
-      // Request HealthKit permissions (Issue #8: Apple Watch pulse)
-      try {
-        final healthRepo = ref.read(healthRepositoryProvider);
-
-        final granted = await healthRepo.requestPermissions();
-
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('priv_heartbeat', granted);
-
-        await prefs.setBool('is_new_user', true);
-
-        debugPrint(
-          '[ProfileSetup] HealthKit permissions ${granted ? "granted" : "denied"}',
-        );
-      } catch (e) {
-        final prefs = await SharedPreferences.getInstance();
-
-        await prefs.setBool('priv_heartbeat', false);
-
-        debugPrint('[ProfileSetup] HealthKit permission request failed: $e');
-      }
+      // Health access is requested later, when the user first opens a health
+      // feature. Do not prompt during sign-up.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('priv_heartbeat', false);
+      await prefs.setBool('is_new_user', true);
 
       // Schedule medication notifications for any existing medications
       try {
@@ -483,7 +476,7 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                               if (phone.length < 7)
                                 return 'Enter at least 7 digits';
                               if (_dialCode == '+1' &&
-                                  !RegExp(r'^[6-9]\d{9}$').hasMatch(phone)) {
+                                  !RegExp(r'^\d{10}$').hasMatch(phone)) {
                                 return 'Enter a valid 10-digit mobile number';
                               }
 

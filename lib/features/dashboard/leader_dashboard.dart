@@ -3241,6 +3241,99 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
     }
   }
 
+  Future<void> _resolveDueSchedules(String userId) async {
+    final nowUtc = DateTime.now().toUtc();
+
+    final dueSchedules = await Supabase.instance.client
+        .from('checkin_schedules')
+        .select()
+        .eq('assigned_user_id', userId)
+        .eq('is_active', true)
+        .eq('is_completed', false)
+        .lte('scheduled_at', nowUtc.toIso8601String());
+
+    for (final schedule in dueSchedules) {
+      final recurrence = schedule['recurrence'] as String?;
+      final isRecurring =
+          recurrence == 'daily' ||
+          recurrence == 'every_other_day' ||
+          recurrence == 'weekly' ||
+          recurrence == 'monthly';
+
+      if (isRecurring) {
+        DateTime nextDate = DateTime.parse(schedule['scheduled_at']).toUtc();
+
+        DateTime nextOccurrence(DateTime from) {
+          switch (recurrence) {
+            case 'daily':
+              return from.add(const Duration(days: 1));
+            case 'every_other_day':
+              return from.add(const Duration(days: 2));
+            case 'weekly':
+              final days = List<int>.from(schedule['days_of_week'] ?? []);
+              if (days.isEmpty) {
+                return from.add(const Duration(days: 7));
+              }
+              final currentDay = from.weekday % 7;
+              int? found;
+              for (final d in days) {
+                if (d > currentDay) {
+                  found = d;
+                  break;
+                }
+              }
+              found ??= days.first + 7;
+              final diff = found - currentDay;
+              return from.add(Duration(days: diff > 0 ? diff : 7));
+            case 'monthly':
+              return DateTime(
+                from.year,
+                from.month + 1,
+                from.day,
+                from.hour,
+                from.minute,
+              );
+            default:
+              return from.add(const Duration(days: 1));
+          }
+        }
+
+        // One click clears all missed occurrences. Jump to the first
+        // occurrence that is still in the future: today's time when it has
+        // not passed yet, otherwise the next date and time.
+        var guard = 0;
+        do {
+          nextDate = nextOccurrence(nextDate);
+          guard++;
+        } while (!nextDate.isAfter(nowUtc) && guard < 10000);
+
+        await Supabase.instance.client
+            .from('checkin_schedules')
+            .update({
+              'status': 'pending',
+              'completed_at': DateTime.now().toIso8601String(),
+              'scheduled_at': nextDate.toIso8601String(),
+              'reminder_sent': false,
+              'reminder_sent_at': null,
+              'missed_alert_sent': false,
+              'missed_alert_sent_at': null,
+              'last_emergency_alert_at': null,
+            })
+            .eq('id', schedule['id']);
+      } else {
+        await Supabase.instance.client
+            .from('checkin_schedules')
+            .update({
+              'is_completed': true,
+              'completed_at': DateTime.now().toIso8601String(),
+              'status': 'completed',
+              'last_emergency_alert_at': null,
+            })
+            .eq('id', schedule['id']);
+      }
+    }
+  }
+
   Future<bool?> _showCheckinDialog() async {
     final result = await showDialog(
       context: context,
@@ -3577,6 +3670,9 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                       // ❌ DELETE the old `final schedule = ...` fetch here — REMOVE IT
                       // ❌ DELETE the second `fullSchedule` fetch inside if(isRecurring) — REMOVE IT
 
+                      // One click clears all missed schedules for this user.
+                      await _resolveDueSchedules(widget.assignedUserId);
+
                       DateTime? nextDate;
 
                       if (isRecurring) {
@@ -3586,6 +3682,7 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                         // Roll forward until the next occurrence is in the
                         // future, so a late check-in never leaves a schedule
                         // pointing at a time that already passed.
+                        var guard = 0;
                         do {
                           switch (recurrence) {
                             // continues below...
@@ -3618,8 +3715,9 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
 
                                 found ??= days.first + 7;
 
+                                final diff = found - currentDay;
                                 next = next.add(
-                                  Duration(days: found - currentDay),
+                                  Duration(days: diff > 0 ? diff : 7),
                                 );
                               }
 
@@ -3635,7 +3733,8 @@ class _NextCheckinCardState extends ConsumerState<_NextCheckinCard> {
                               );
                               break;
                           }
-                        } while (next.isBefore(nowUtc));
+                          guard++;
+                        } while (!next.isAfter(nowUtc) && guard < 10000);
                         nextDate = next;
                       }
 

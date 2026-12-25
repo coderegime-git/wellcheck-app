@@ -248,7 +248,7 @@ class _RegistrationScreenState extends ConsumerState<RegistrationScreen> {
         return 'Please enter a valid phone number';
       }
       // Stricter check for India
-      if (_dialCode == '+1' && !RegExp(r'^[6-9]\d{9}$').hasMatch(digits)) {
+      if (_dialCode == '+1' && !RegExp(r'^\d{10}$').hasMatch(digits)) {
         return 'Enter a valid 10-digit mobile number';
       }
       return null;

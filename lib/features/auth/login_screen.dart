@@ -484,7 +484,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       if (digits.length < 6 || digits.length > 14) {
         return 'Please enter a valid phone number';
       }
-      if (_dialCode == '+1' && !RegExp(r'^[6-9]\d{9}$').hasMatch(digits)) {
+      if (_dialCode == '+1' && !RegExp(r'^\d{10}$').hasMatch(digits)) {
         return 'Enter a valid 10-digit mobile number';
       }
       return null;

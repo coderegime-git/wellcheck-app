@@ -83,10 +83,7 @@ class PurchasesService {
   }
 
   bool _isProActive(CustomerInfo? info) {
-    if (info == null) return false;
-    return info.entitlements.active.containsKey(
-      RCConfig.entitlementWellCheckPro,
-    );
+    return RCConfig.hasActiveSubscription(info);
   }
 
   // ──────────────────────────────────────────────

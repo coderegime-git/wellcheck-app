@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:well_check_v3/config/rc_config.dart';
 import 'package:well_check_v3/core/design/shield_theme.dart';
 import 'package:well_check_v3/core/data/user_profile_provider.dart';
 import 'package:well_check_v3/core/data/auth_repository.dart';
@@ -23,6 +24,8 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
 
   bool _hasPremium = false;
   bool _hasBasic = false;
+  String _premiumPlan = 'monthly'; // 'monthly' or 'yearly'
+  String _basicPlan = 'monthly'; // 'monthly' or 'yearly'
   int _currentMemberCount = 0; // fetch from your family members list
 
   @override
@@ -39,8 +42,38 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
       final customerInfo = await Purchases.getCustomerInfo();
       final active = customerInfo.entitlements.active;
 
-      _hasPremium = active.containsKey('WellCheck Premium');
-      _hasBasic = active.containsKey('WellCheck Pro');
+      String planType(EntitlementInfo? e) {
+        if (e == null) return 'monthly';
+        return RCConfig.isYearlyProduct(e.productIdentifier)
+            ? 'yearly'
+            : 'monthly';
+      }
+
+      final oldPremiumInfo =
+          active[RCConfig.entitlementWellCheckPremium] ??
+          active[RCConfig.entitlementWellCheckPremiumAlt];
+      final oldBasicInfo = active[RCConfig.entitlementWellCheckPro];
+      final annual = active[RCConfig.entitlementAnnualRollout];
+      final annualProduct = annual?.productIdentifier.toLowerCase() ?? '';
+      final annualPremium = annual != null && RCConfig.isPremiumProduct(annualProduct);
+
+      _hasPremium = oldPremiumInfo != null || annualPremium;
+      _hasBasic =
+          oldBasicInfo != null || (annual != null && !annualPremium);
+
+      if (oldPremiumInfo != null) {
+        _premiumPlan = planType(oldPremiumInfo);
+      }
+      if (oldBasicInfo != null) {
+        _basicPlan = planType(oldBasicInfo);
+      }
+      if (annual != null) {
+        if (annualPremium) {
+          _premiumPlan = planType(annual);
+        } else {
+          _basicPlan = planType(annual);
+        }
+      }
 
       // 2. Get current family member count from your provider
       final profile = await ref.read(currentUserProfileProvider.future);
@@ -163,7 +196,11 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
 
                   // Plan badge
                   const SizedBox(height: 12),
-                  _PlanBadge(isPremium: _hasPremium),
+                  _PlanBadge(
+                    isPremium: _hasPremium,
+                    premiumPlan: _premiumPlan,
+                    basicPlan: _basicPlan,
+                  ),
 
                   const SizedBox(height: 16),
 
@@ -308,8 +345,14 @@ class _InviteMemberDialogState extends ConsumerState<InviteMemberDialog> {
 // Small badge showing current plan
 class _PlanBadge extends StatelessWidget {
   final bool isPremium;
+  final String premiumPlan;
+  final String basicPlan;
 
-  const _PlanBadge({required this.isPremium});
+  const _PlanBadge({
+    required this.isPremium,
+    this.premiumPlan = 'monthly',
+    this.basicPlan = 'monthly',
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -333,8 +376,12 @@ class _PlanBadge extends StatelessWidget {
           const SizedBox(width: 4),
           Text(
             isPremium
-                ? 'Premium — up to 5 members'
-                : 'Basic — 1 additional member',
+                ? (premiumPlan == 'yearly'
+                      ? 'Premium Yearly — up to 5 members'
+                      : 'Premium Monthly — up to 5 members')
+                : (basicPlan == 'yearly'
+                      ? 'Basic Yearly — 1 additional member'
+                      : 'Basic Monthly — 1 additional member'),
             style: TextStyle(
               fontSize: 12,
               color: isPremium

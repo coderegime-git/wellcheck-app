@@ -14,7 +14,7 @@ import 'package:geolocator/geolocator.dart';
 
 import '../../core/data/safety_repository.dart';
 import '../../core/notifications/checkin_service.dart';
-import '../../services/app_rating_service.dart';
+import '../dashboard/widgets/check_in_success.dart';
 import '../../main.dart';
 
 class CheckInSheet extends ConsumerStatefulWidget {
@@ -180,20 +180,20 @@ class _CheckInSheetState extends ConsumerState<CheckInSheet> {
 
       if (mounted) {
         ref.invalidate(safetyRepositoryProvider);
+        // Keep the root navigator context: the sheet closes before the popup
+        // opens. The popup also asks for the store rating after it closes.
+        final rootContext = Navigator.of(context, rootNavigator: true).context;
+        final messenger = ScaffoldMessenger.of(context);
         context.pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              gpsSuccess
-                  ? 'Check-in successful!'
-                  : 'Check-in successful! (GPS unavailable)',
+        showCheckInSuccess(rootContext);
+        if (!gpsSuccess) {
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text('Check-in successful! (GPS unavailable)'),
+              backgroundColor: Colors.orange,
             ),
-            backgroundColor: gpsSuccess
-                ? ShieldColors.safeZoneGreen
-                : Colors.orange,
-          ),
-        );
-        unawaited(AppRatingService.onSuccessfulCheckIn());
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -689,20 +689,20 @@ class _ScheduleCheckInSheetState extends ConsumerState<ScheduleCheckInSheet> {
 
       if (mounted) {
         ref.invalidate(safetyRepositoryProvider);
+        // Keep the root navigator context: the sheet closes before the popup
+        // opens. The popup also asks for the store rating after it closes.
+        final rootContext = Navigator.of(context, rootNavigator: true).context;
+        final messenger = ScaffoldMessenger.of(context);
         context.pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              gpsSuccess
-                  ? 'Check-in successful!'
-                  : 'Check-in successful! (GPS unavailable)',
+        showCheckInSuccess(rootContext);
+        if (!gpsSuccess) {
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text('Check-in successful! (GPS unavailable)'),
+              backgroundColor: Colors.orange,
             ),
-            backgroundColor: gpsSuccess
-                ? ShieldColors.safeZoneGreen
-                : Colors.orange,
-          ),
-        );
-        unawaited(AppRatingService.onSuccessfulCheckIn());
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
